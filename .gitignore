@@ -4,5 +4,11 @@ payload.min.fs
 
 __pycache__/
 
+# Build reports from the Part Studio builders.
+partstudio-tools/out/
+
 # Personal permission/tool overrides; .claude/settings.json is the shared project config.
 .claude/settings.local.json
+
+# Feature dumps written into the tool directory by dump-features.mjs.
+profiler-tools/*.json

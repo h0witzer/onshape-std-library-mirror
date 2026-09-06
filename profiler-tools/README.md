@@ -32,7 +32,11 @@ Everything lands in `out/<TAG>.json`. Sessions are short-lived, so expect an ass
 | `node run-tests.mjs <featureType>...` | the loop for a TEST: push the tester, re-insert the features (which forces the rebuild), profile, print the verdicts |
 | `node notices.mjs` | verdicts and printlns without pushing or inserting: watch a Part Studio and read the notices pane |
 | `node elements.mjs` | the document's tab inventory and its current microversion |
+| `node document-status.mjs` | per-feature regen status for EVERY Part Studio in the document in one session (`ONLY=<featureType>` to show just the studios using one feature) — the after-push check, since every same-document instance rebuilds against new code at once |
 | `node new-partstudio.mjs` | create an empty Part Studio tab (`NAME=...`) |
+| `node new-featurestudio.mjs` | create an empty Feature Studio tab (`NAME=...`) and print every tab with its element microversion, which is what a same-document import line needs |
+| `node fs-annotations.mjs` | every compile error and warning in a Feature Studio with line numbers, read from Ace's own annotation list (`FS_EID=`); no scrolling, no panel click; a screenshot lands in `out/` as well |
+| `node commit-tab.mjs` | make an EDITOR commit of a Feature Studio (`FS_EID=`) so Onshape rewrites its same-document import versions to the imported tabs' current element microversions, then print those lines — the API push stores bytes and never rewrites them |
 | `node insert-tests.mjs <featureType>...` | insert test features from the tester tab into a Part Studio, replacing stale copies |
 | `node set-params.mjs` | change parameters on a feature ALREADY in a Part Studio (`MATCH=` its type, `SET=name=value,...`) — re-inserting to flip one toggle resets every other parameter, so two runs stop being comparable; a parameter the stored feature lacks is added, which is what a newly declared dialog toggle needs before it reads as anything but its default |
 | `node solo-insert.mjs <featureType>...` | insert each one ALONE, clearing between, so the status is a per-feature verdict |

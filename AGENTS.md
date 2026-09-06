@@ -133,6 +133,7 @@ there is metered, and for diagnostics they report *more* than the MCP does:
 | Diff a tab against the local file | `node profiler-tools/sync.mjs` |
 | Tab inventory and microversion | `node profiler-tools/elements.mjs` |
 | Per-function timings | `TAG=x node profiler-tools/report.mjs --push` |
+| Build a configurable Part Studio from a model file and check it | `MODEL=deskware/hokConnector node partstudio-tools/build.mjs` |
 
 `profiler-tools/README.md` has the full table; the mechanism and its traps are in
 `docs/ONSHAPE_PROFILER_SCRAPING.md` and `docs/ONSHAPE_DRAWINGS_API.md`.

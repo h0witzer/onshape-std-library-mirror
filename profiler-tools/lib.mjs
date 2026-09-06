@@ -21,7 +21,7 @@ export const OUT_DIR = join(HERE, 'out');
 export const DID = process.env.OS_DID ?? '9576a1791057cd3c538a7826';
 export const WID = process.env.OS_WID ?? '4eb9c6e3e3a274ceddf5d819';
 export const UTILS_EID = process.env.OS_UTILS_EID ?? '5c27bfb0b1dfa896edb18563'; // SolidSweepUtils feature studio
-export const OTHER_EID = 'eb066ca2f397f85c926d9bf7'; // the second tab the owner named
+export const OTHER_EID = process.env.OS_TESTER_EID ?? 'eb066ca2f397f85c926d9bf7'; // the tester tab; the solid sweep tester by default
 
 export const docUrl = (eid) => `https://cad.onshape.com/documents/${DID}/w/${WID}/e/${eid}`;
 

@@ -43,6 +43,11 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PS_EID = process.env.PS_EID ?? 'ea13555529d7dd12c3b870d3';
 const PS_NAME = process.env.PS_NAME ?? 'Analytic Profile Tests';
+// TESTER_EID / TESTER_SOURCE re-point the tester tab and its local file the same way OS_DID /
+// OS_WID re-point the document, so any project's tester runs through this loop, not just the
+// solid sweep's. Defaults preserve the original behavior.
+const TESTER_EID = process.env.TESTER_EID ?? OTHER_EID;
+const TESTER_SOURCE = process.env.TESTER_SOURCE ?? join(HERE, '..', 'custom-features', 'solidSweepTester.fs');
 const TAG = process.env.TAG ?? 'run-tests';
 const WAIT_MINUTES = Number(process.env.WAIT_MINUTES ?? 10);
 // MONITOR, not Profile: this script reads verdicts and printlns, never the profiler's table, and
@@ -109,12 +114,12 @@ const { browser, page } = await openSession();
 try {
   await mkdir(OUT_DIR, { recursive: true });
   await page.setViewportSize({ width: 1920, height: 1200 });
-  await page.goto(docUrl(OTHER_EID), { waitUntil: 'domcontentloaded' });
+  await page.goto(docUrl(TESTER_EID), { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(8000);
 
   if (PUSH) {
-    const local = await readFile(join(HERE, '..', 'custom-features', 'solidSweepTester.fs'), 'utf8');
-    const res = await pushFeatureStudio(page, OTHER_EID, local);
+    const local = await readFile(TESTER_SOURCE, 'utf8');
+    const res = await pushFeatureStudio(page, TESTER_EID, local);
     // The tester's same-document import has its version rewritten on commit, so a one-line
     // mismatch there is expected; anything larger is not.
     log(`pushed tester: status ${res.status}, ${res.bytes} bytes, ${res.verified ? 'identical' : 'differs (expect the import version line)'}`);
@@ -174,7 +179,7 @@ try {
     await page.waitForTimeout(1500);
   }
   const mv = await apiGet(page, `/api/v14/documents/d/${DID}/w/${WID}/currentmicroversion`);
-  const namespace = `e${OTHER_EID}::m${mv.body?.microversion}`;
+  const namespace = `e${TESTER_EID}::m${mv.body?.microversion}`;
   const groupCount = Math.max(BOOL_GROUPS.length, ENUM_GROUPS.length, QUANTITY_GROUPS.length);
   for (let groupIndex = 0; groupIndex < groupCount; groupIndex += 1) {
     // A single group in one variable applies to EVERY group of the others, so sweeping one

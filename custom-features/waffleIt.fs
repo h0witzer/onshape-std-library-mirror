@@ -1,843 +1,1339 @@
-// Waffle It slices a selected body into a grid of extruded rectangles to prepare geometry for laser cutting.
+// Waffle It slices a solid into sheets of one material thickness for laser cutting, in the manner of the retired
+// 123D Make. Modes: Pancake (layers stacked along the frame Z axis), Waffle (two vertical families of interlocked
+// slabs with half-depth cross slots), Honeycomb (three vertical families at 60 degrees, offset so that no three
+// slabs meet), Pie (half-ribs radiating from the frame Z axis, each trimmed to its own wedge, with cross discs
+// perpendicular to the axis), and Banana (slabs perpendicular to a curve, trimmed against their neighbors inside
+// bends, with cross layers perpendicular to frame Z). Every mode feeds one pipeline: slab placement, trimming to
+// the body, neighbor trimming, cross slots, normalization to full-thickness material, and an optional sheet metal
+// conversion. Design, derivations and the verification plan: docs/specs/WAFFLE_IT_SPEC.md
+//
 // Inputs:
-//  - selectedBody : Body query to slice
-//  - planeSpacing : Distance between slicing planes along the X and Y axes of the reference frame
-//  - matThick : Material thickness that controls extrusion depth
-//  - defRefFrame : Boolean to select a mate connector as the slicing reference frame
-//  - referenceFrame : Mate connector query when defRefFrame is true, defines the placement of the slicing grid
-//  - outputSheetMetal : Boolean to output results as sheet metal bodies
-//  - deleteInputBody : Boolean to delete the input body after the waffling operation is completed
-FeatureScript 2815;
-// import(path : "onshape/std/geometry.fs", version : "2815.0");
-import(path : "onshape/std/common.fs", version : "2815.0");
-import(path : "onshape/std/query.fs", version : "2815.0");
-import(path : "onshape/std/box.fs", version : "2815.0");
-import(path : "onshape/std/sheetMetalAttribute.fs", version : "2815.0");
-import(path : "onshape/std/sheetMetalUtils.fs", version : "2815.0");
-import(path : "onshape/std/evaluate.fs", version : "2815.0");
-import(path : "onshape/std/topologyUtils.fs", version : "2815.0");
-import(path : "onshape/std/attributes.fs", version : "2815.0");
-import(path : "onshape/std/primitives.fs", version : "2815.0");
-import(path : "onshape/std/fillSurface.fs", version : "2815.0");
+//  - slicingMode : SlicingMode selecting how the slice planes are generated
+//  - selectedBody : the solid body to slice
+//  - radialSliceCount : number of planes through the reference frame Z axis, spread over 180 degrees (Pie)
+//  - curveEdges, curveSpacing : the path and the arc-length spacing of slices along it (Banana)
+//  - crossMembers : add a family of slabs perpendicular to frame Z that the ribs or curve slabs slot into (Pie, Banana)
+//  - planeSpacing : distance between parallel slice planes, including the cross members
+//  - matThick : material thickness, which is both the slab thickness and the sheet metal thickness
+//  - defRefFrame, referenceFrame : optional mate connector defining the slicing frame; the world frame otherwise
+//  - cutCrossSlots : cut half-depth slots where slabs of different families cross
+//  - normalizeGeometry, normalizationMethod : reduce every slab to material spanning the full thickness, either by
+//    the exact complement outline or by the faster intersection of the two cap regions
+//  - outputSheetMetal, bendRadius, kFactor, minimalClearance : convert the slabs to sheet metal parts
+//  - deleteInputBody : delete the sliced body afterwards
+//
+// STATUS 2026-09-05: refactored from the two-direction-only version. The mode generators, the single-pattern slab
+// placement, the box-based cross-slot tools and the complement-outline normalization are new and awaiting live
+// verification against the checks in the spec.
+FeatureScript 3070;
+import(path : "onshape/std/common.fs", version : "3070.0");
+import(path : "onshape/std/attributes.fs", version : "3070.0");
+import(path : "onshape/std/box.fs", version : "3070.0");
+import(path : "onshape/std/containers.fs", version : "3070.0");
+import(path : "onshape/std/context.fs", version : "3070.0");
+import(path : "onshape/std/coordSystem.fs", version : "3070.0");
+import(path : "onshape/std/curveGeometry.fs", version : "3070.0");
+import(path : "onshape/std/error.fs", version : "3070.0");
+import(path : "onshape/std/evaluate.fs", version : "3070.0");
+import(path : "onshape/std/feature.fs", version : "3070.0");
+import(path : "onshape/std/geomOperations.fs", version : "3070.0");
+import(path : "onshape/std/math.fs", version : "3070.0");
+import(path : "onshape/std/matrix.fs", version : "3070.0");
+import(path : "onshape/std/path.fs", version : "3070.0");
+import(path : "onshape/std/primitives.fs", version : "3070.0");
+import(path : "onshape/std/query.fs", version : "3070.0");
+import(path : "onshape/std/sheetMetalAttribute.fs", version : "3070.0");
+import(path : "onshape/std/sheetMetalUtils.fs", version : "3070.0");
+import(path : "onshape/std/sketch.fs", version : "3070.0");
+import(path : "onshape/std/splitoperationkeeptype.gen.fs", version : "3070.0");
+import(path : "onshape/std/surfaceGeometry.fs", version : "3070.0");
+import(path : "onshape/std/transform.fs", version : "3070.0");
+import(path : "onshape/std/units.fs", version : "3070.0");
+import(path : "onshape/std/valueBounds.fs", version : "3070.0");
+import(path : "onshape/std/vector.fs", version : "3070.0");
+
+// How the slice planes are generated. Waffle is listed first so that it is the default for new features and for
+// instances created before the mode existed.
+export enum SlicingMode
+{
+    annotation { "Name" : "Waffle" }
+    WAFFLE,
+    annotation { "Name" : "Honeycomb" }
+    HONEYCOMB,
+    annotation { "Name" : "Pancake" }
+    PANCAKE,
+    annotation { "Name" : "Pie" }
+    PIE,
+    annotation { "Name" : "Banana" }
+    BANANA
+}
+
+// How a slab is reduced to the material that spans the full thickness: the exact complement outline or the faster
+// intersection of the two cap regions.
+export enum NormalizationMethod
+{
+    annotation { "Name" : "Exact" }
+    EXACT,
+    annotation { "Name" : "Fast" }
+    FAST
+}
+
+const START_CAP_ATTRIBUTE = "waffleItStartCap";
+const END_CAP_ATTRIBUTE = "waffleItEndCap";
+// Body attribute carried by every helper body (tool boxes, cells, prisms, planes, outlines). Slab queries follow the
+// seed faces by descent, and a helper built from a slab face descends from it too, so helpers are excluded by tag.
+const HELPER_ATTRIBUTE = "waffleItHelper";
+
+// Slot tools reach this fraction of the thickness past a cell along the slot direction and along the slab's own
+// normal, so that no tool face is coincident with a slab face.
+const SLOT_TOOL_MARGIN_FACTOR = 0.05;
+// Complement boxes extend this many thicknesses past the slab footprint so that the complement always has a rim.
+const COMPLEMENT_FOOTPRINT_MARGIN_FACTOR = 1.0;
+// Normalization tools extend this many thicknesses to either side of the cap plane they are built from.
+const NORMALIZATION_TOOL_REACH_FACTOR = 1.5;
+// Parallel slabs are normalized in one batch only when the spacing keeps one slab's tools clear of its neighbors.
+const NORMALIZATION_BATCH_SPACING_FACTOR = 2.5;
+
+const RADIAL_SLICE_COUNT_BOUNDS = { (unitless) : [1, 6, 360] } as IntegerBoundSpec;
 
 annotation { "Feature Type Name" : "Waffle It" }
 export const sheetMetalStart = defineSheetMetalFeature(function(context is Context, id is Id, definition is map)
     precondition
     {
-        annotation { "Name" : "Body", "Filter" : EntityType.BODY, "MaxNumberOfPicks" : 1 }
+        annotation { "Name" : "Slicing mode", "UIHint" : UIHint.SHOW_LABEL }
+        definition.slicingMode is SlicingMode;
+
+        annotation { "Name" : "Body", "Filter" : EntityType.BODY && BodyType.SOLID, "MaxNumberOfPicks" : 1 }
         definition.selectedBody is Query;
 
-        annotation { "Name" : "Plane Spacing" }
-        isLength(definition.planeSpacing, LENGTH_BOUNDS);
+        if (definition.slicingMode == SlicingMode.PIE)
+        {
+            annotation { "Name" : "Slice count" }
+            isInteger(definition.radialSliceCount, RADIAL_SLICE_COUNT_BOUNDS);
+        }
 
-        annotation { "Name" : "Material Thickness" }
+        if (definition.slicingMode == SlicingMode.BANANA)
+        {
+            annotation { "Name" : "Curve", "Filter" : EntityType.EDGE }
+            definition.curveEdges is Query;
+
+            annotation { "Name" : "Slice spacing along the curve" }
+            isLength(definition.curveSpacing, LENGTH_BOUNDS);
+        }
+
+        if (definition.slicingMode == SlicingMode.PIE || definition.slicingMode == SlicingMode.BANANA)
+        {
+            annotation { "Name" : "Cross members", "Default" : true }
+            definition.crossMembers is boolean;
+        }
+
+        if (definition.slicingMode == SlicingMode.WAFFLE ||
+            definition.slicingMode == SlicingMode.HONEYCOMB ||
+            definition.slicingMode == SlicingMode.PANCAKE ||
+            ((definition.slicingMode == SlicingMode.PIE || definition.slicingMode == SlicingMode.BANANA) && definition.crossMembers))
+        {
+            annotation { "Name" : "Plane spacing" }
+            isLength(definition.planeSpacing, LENGTH_BOUNDS);
+        }
+
+        annotation { "Name" : "Material thickness" }
         isLength(definition.matThick, LENGTH_BOUNDS);
 
-
-        annotation { "Name" : "Define Reference Frame" }
+        annotation { "Name" : "Define reference frame" }
         definition.defRefFrame is boolean;
-
 
         if (definition.defRefFrame)
         {
-            annotation { "Name" : "Reference Frame", "Filter" : BodyType.MATE_CONNECTOR, "MaxNumberOfPicks" : 1 }
+            annotation { "Name" : "Reference frame", "Filter" : BodyType.MATE_CONNECTOR, "MaxNumberOfPicks" : 1 }
             definition.referenceFrame is Query;
         }
 
-        annotation { "Name" : "Normalize Geometry" }
+        if (definition.slicingMode == SlicingMode.WAFFLE ||
+            definition.slicingMode == SlicingMode.HONEYCOMB ||
+            ((definition.slicingMode == SlicingMode.PIE || definition.slicingMode == SlicingMode.BANANA) && definition.crossMembers))
+        {
+            annotation { "Name" : "Cut cross slots", "Default" : true }
+            definition.cutCrossSlots is boolean;
+        }
+
+        annotation { "Name" : "Normalize geometry", "Default" : true }
         definition.normalizeGeometry is boolean;
 
-        annotation { "Name" : "Output as Sheet Metal" }
+        if (definition.normalizeGeometry)
+        {
+            annotation { "Name" : "Normalization method", "UIHint" : UIHint.SHOW_LABEL }
+            definition.normalizationMethod is NormalizationMethod;
+        }
+
+        annotation { "Name" : "Output as sheet metal" }
         definition.outputSheetMetal is boolean;
 
         if (definition.outputSheetMetal)
         {
-            annotation { "Name" : "Bend Radius" }
+            annotation { "Name" : "Bend radius" }
             isLength(definition.bendRadius, SM_BEND_RADIUS_BOUNDS);
 
-            annotation { "Name" : "K Factor" }
+            annotation { "Name" : "K factor" }
             isReal(definition.kFactor, K_FACTOR_BOUNDS);
 
-            annotation { "Name" : "Minimal Clearance" }
+            annotation { "Name" : "Minimal clearance" }
             isLength(definition.minimalClearance, SM_MINIMAL_CLEARANCE_BOUNDS);
         }
 
         annotation { "Name" : "Delete input body" }
         definition.deleteInputBody is boolean;
-
     }
     {
-        // Establish the coordinate system used for slicing
-        var referenceFrame = WORLD_COORD_SYSTEM;
+        const nextOperationId = operationIdGenerator(id);
+        const materialThickness = definition.matThick;
 
-        if (definition.defRefFrame == true)
+        var referenceFrame = WORLD_COORD_SYSTEM;
+        if (definition.defRefFrame)
         {
-            referenceFrame = evMateConnector(context, {
-                        "mateConnector" : definition.referenceFrame
-                    });
+            referenceFrame = evMateConnector(context, { "mateConnector" : definition.referenceFrame });
         }
 
-        // Get a world-aligned bounding box for creating the cuboid to intersect with
-        // This avoids transformation complexity - the cuboid will always be axis-aligned
-        var worldBoundingBox = evBox3d(context, {
-                "topology" : definition.selectedBody,
-                "tight" : true
-            });
+        const bodyExtent = measureBodyExtent(context, definition.selectedBody);
+        var sliceSets = generateSliceSets(context, definition, referenceFrame, bodyExtent);
 
-        var referenceFrameToWorldTransform = toWorld(referenceFrame);
-
-        // Build slice sets for X and Y orientations
-        const xSliceSetDefinition = {
-            "featureIdPrefix" : id,
-            "setLabel" : "X",
-            "normalVector" : vector([1, 0, 0]),
-            "upVector" : vector([0, 1, 0]),
-            "planeSpacing" : definition.planeSpacing,
-            "referenceFrameToWorldTransform" : referenceFrameToWorldTransform,
-            "materialThickness" : definition.matThick,
-            "worldBoundingBox" : worldBoundingBox,
-            "targetBody" : definition.selectedBody
-        };
-        
-        const ySliceSetDefinition = {
-            "featureIdPrefix" : id,
-            "setLabel" : "Y",
-            "normalVector" : vector([0, 1, 0]),
-            "upVector" : vector([0, 0, 1]),
-            "planeSpacing" : definition.planeSpacing,
-            "referenceFrameToWorldTransform" : referenceFrameToWorldTransform,
-            "materialThickness" : definition.matThick,
-            "worldBoundingBox" : worldBoundingBox,
-            "targetBody" : definition.selectedBody
-        };
-        
-        var xSliceResult = generateSliceSet(context, xSliceSetDefinition);
-        var ySliceResult = generateSliceSet(context, ySliceSetDefinition);
-
-        // Intersect each sheet with the target solid to retain only in-bounds material before generating cross-slot geometry.
-        const sliceSets = [xSliceResult, ySliceResult];
-        const trimmedSliceSets = trimSliceSetsToSolid(context, id, sliceSets, definition.selectedBody);
-
-        // Generate cross-slot geometry
-        generateSlotsForSliceSets(context, id, trimmedSliceSets, referenceFrame);
-
-        // After trimming the intersecting grid, find all non-cap faces on each slice and project their geometry to
-        // the START cap face. Thicken the flattened projections and remove the results from the slice.
-        // This subtractive operation guarantees the slices lie inside of the original target volume.
-        if (definition.normalizeGeometry == true)
+        var planeCount = 0;
+        for (var sliceSet in sliceSets)
         {
-            // Process all slice bodies together using attribute queries to find cap faces
-            for (var sliceSet in trimmedSliceSets)
+            planeCount += size(sliceSet.planes);
+        }
+        if (planeCount == 0)
+        {
+            throw regenError("No slice plane crosses the body. Reduce the spacing or move the reference frame.");
+        }
+
+        sliceSets = placeSlabs(context, nextOperationId, sliceSets, bodyExtent, materialThickness);
+        trimSlabsToBody(context, nextOperationId, sliceSets, definition.selectedBody);
+        // Without normalization the slabs are the raw material the body occupies, including pieces thinner than
+        // the sheet at its extremes; normalization is the switch that demands full-thickness pieces.
+        if (definition.normalizeGeometry)
+        {
+            deleteSlabPiecesWithoutBothCaps(context, nextOperationId, sliceSets);
+        }
+
+        // Ribs meet at the axis and curve slabs meet inside bends; each such set partitions its own crossings.
+        for (var sliceSet in sliceSets)
+        {
+            if (sliceSet.trimNeighbors == true)
             {
-                const allSliceBodies = qUnion(mapArray(sliceSet.sliceIds, function(sliceId)
-                        {
-                            return qCreatedBy(sliceId + "extrudeSlice", EntityType.BODY);
-                        }));
-                normalizeSliceGeometryForLasercutting(context, id + "normalize" + sliceSet.setLabel, allSliceBodies, definition.matThick);
+                resolveNeighborOverlaps(context, nextOperationId, sliceSet);
             }
         }
 
-        // Convert to sheet metal if requested
-        if (definition.outputSheetMetal == true)
+        const cutSlots = definition.cutCrossSlots == true && size(sliceSets) > 1;
+        const normalizeExactly = definition.normalizeGeometry && definition.normalizationMethod == NormalizationMethod.EXACT;
+        var unitCube = qNothing();
+        if (cutSlots || normalizeExactly)
         {
-            convertSlicesToSheetMetal(context, id, trimmedSliceSets, definition);
+            unitCube = createUnitCube(context, nextOperationId);
         }
 
-        // Delete the input body if requested
+        if (cutSlots)
+        {
+            cutCrossSlotsBetweenSets(context, nextOperationId, sliceSets, unitCube, materialThickness);
+        }
+
+        if (definition.normalizeGeometry)
+        {
+            normalizeSlabs(context, id, nextOperationId, sliceSets, unitCube, materialThickness, definition.normalizationMethod);
+        }
+
+        if (cutSlots || normalizeExactly)
+        {
+            deleteBodiesIfAny(context, nextOperationId("deleteUnitCube"), unitCube);
+        }
+
+        const allSlabs = allSlabBodies(sliceSets);
+        if (isQueryEmpty(context, allSlabs))
+        {
+            throw regenError("Every slice was removed. Check the material thickness against the body.");
+        }
+
+        if (definition.outputSheetMetal)
+        {
+            convertSlabsToSheetMetal(context, id, nextOperationId, allSlabs, definition);
+        }
+
         if (definition.deleteInputBody)
         {
-            opDeleteBodies(context, id + "deleteInputBody", {
-                        "entities" : definition.selectedBody
-                    });
+            opDeleteBodies(context, nextOperationId("deleteInputBody"), { "entities" : definition.selectedBody });
         }
+    }, {
+            "slicingMode" : SlicingMode.WAFFLE,
+            "crossMembers" : true,
+            "cutCrossSlots" : true,
+            "normalizationMethod" : NormalizationMethod.EXACT
+        });
 
-    }, {});
+// ---------------------------------------------------------------------------------------------------------------
+// Operation ids
+// ---------------------------------------------------------------------------------------------------------------
 
-// Generate a set of slice bodies by creating planes at regular intervals along a normal direction,
-// intersecting each plane with a bounding box to get the slice profile, and extruding to create bodies.
-// Supports arbitrary slice orientations for future curve-based slicing features.
+// Returns a function that produces operation ids under `featureId`. Every id carries an unstable component ahead
+// of its label, so each operation sits under its own parent and no parent id recurs later in the operation
+// history. The label only makes the history readable.
 // Inputs:
-//  - context : Execution context
-//  - sliceSetDefinition : Map containing:
-//      - featureIdPrefix : Base id for naming geometry
-//      - setLabel : String label for this set (e.g., "X", "Y")
-//      - normalVector : Normal vector for the slicing planes in reference frame coordinates
-//      - upVector : Up vector for orienting the slices in reference frame coordinates
-//      - planeSpacing : Distance between consecutive slices
-//      - referenceFrameToWorldTransform : Transform from reference frame to world coordinates
-//      - materialThickness : Extrusion depth for the slices
-//      - worldBoundingBox : World-aligned bounding box of the target body
-// Returns: map containing { slicePlanes, sliceIds, setLabel, normalVector, upVector }
-export function generateSliceSet(context is Context, sliceSetDefinition is map) returns map
+//  - featureId : the feature's Id
+// Returns: function(label is string) returns Id
+function operationIdGenerator(featureId is Id) returns function
 {
-    const featureIdPrefix = sliceSetDefinition.featureIdPrefix;
-    const setLabel = sliceSetDefinition.setLabel;
-    const normalVector = sliceSetDefinition.normalVector;
-    const upVector = sliceSetDefinition.upVector;
-    const planeSpacing = sliceSetDefinition.planeSpacing;
-    const referenceFrameToWorldTransform = sliceSetDefinition.referenceFrameToWorldTransform;
-    const materialThickness = sliceSetDefinition.materialThickness;
-    const worldBoundingBox = sliceSetDefinition.worldBoundingBox;
-    const targetBody = sliceSetDefinition.targetBody;
-    
-    var slicePlanes = [] as array;
-    var sliceIds = [] as array;
-    
-    // Calculate the center of the bounding box in reference frame coordinates
-    const boxCenterWorld = (worldBoundingBox.minCorner + worldBoundingBox.maxCorner) / 2;
-    const worldToReferenceTransform = inverse(referenceFrameToWorldTransform);
-    const boxCenter = worldToReferenceTransform * boxCenterWorld;
-    
-    // Find the extent of the world bounding box along the normal direction in reference frame
-    const boundingBoxCornersWorld = [
-        worldBoundingBox.minCorner,
-        vector([worldBoundingBox.maxCorner[0], worldBoundingBox.minCorner[1], worldBoundingBox.minCorner[2]]),
-        vector([worldBoundingBox.minCorner[0], worldBoundingBox.maxCorner[1], worldBoundingBox.minCorner[2]]),
-        vector([worldBoundingBox.minCorner[0], worldBoundingBox.minCorner[1], worldBoundingBox.maxCorner[2]]),
-        vector([worldBoundingBox.maxCorner[0], worldBoundingBox.maxCorner[1], worldBoundingBox.minCorner[2]]),
-        vector([worldBoundingBox.maxCorner[0], worldBoundingBox.minCorner[1], worldBoundingBox.maxCorner[2]]),
-        vector([worldBoundingBox.minCorner[0], worldBoundingBox.maxCorner[1], worldBoundingBox.maxCorner[2]]),
-        worldBoundingBox.maxCorner
-    ];
-    
-    var minDepth = undefined;
-    var maxDepth = undefined;
-    
-    for (var cornerWorld in boundingBoxCornersWorld)
-    {
-        const cornerLocal = worldToReferenceTransform * cornerWorld;
-        const depthProjection = dot(cornerLocal, normalVector);
-        if (minDepth == undefined)
+    var operationCounter = new box(0);
+    return function(label is string) returns Id
         {
-            minDepth = depthProjection;
-            maxDepth = depthProjection;
+            const operationId = featureId + unstableIdComponent(operationCounter[]) + label;
+            operationCounter[] += 1;
+            return operationId;
+        };
+}
+
+// Deletes the bodies a query resolves to, and does nothing when it resolves to none, so that a helper an earlier
+// operation already consumed does not fail the feature.
+// Inputs:
+//  - operationId : id for the delete
+//  - bodies : the bodies to delete
+function deleteBodiesIfAny(context is Context, operationId is Id, bodies is Query)
+{
+    if (!isQueryEmpty(context, bodies))
+    {
+        opDeleteBodies(context, operationId, { "entities" : bodies });
+    }
+}
+
+// Tags helper bodies so that slab queries exclude them. Pattern instances of a tagged body inherit the tag.
+// Inputs:
+//  - bodies : the helper bodies
+function markAsHelper(context is Context, bodies is Query)
+{
+    if (!isQueryEmpty(context, bodies))
+    {
+        setAttribute(context, { "entities" : bodies, "name" : HELPER_ATTRIBUTE, "attribute" : true });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Slice set generation
+// ---------------------------------------------------------------------------------------------------------------
+
+// World-space center and bounding radius of the body. Every slab is a square of half-side radius plus one
+// thickness, centered on the projection of this center onto its plane, so any plane section of the body fits.
+// Inputs:
+//  - body : the body to slice
+// Returns: { center : Vector, radius : ValueWithUnits }
+function measureBodyExtent(context is Context, body is Query) returns map
+{
+    const worldBox = evBox3d(context, { "topology" : body, "tight" : true });
+    return { "center" : box3dCenter(worldBox), "radius" : box3dDiagonalLength(worldBox) / 2 };
+}
+
+// Builds the slice sets for the chosen mode. A slice set is a family of slab mid-planes with shared metadata:
+//  - label : string used in pattern instance names
+//  - isParallel : true when every plane shares one normal, which permits batched operations
+//  - normal : the shared unit normal in world coordinates (parallel sets only)
+//  - spacing : the distance between neighboring planes (parallel sets only)
+//  - planes : array of Plane; for full slabs the origin is the projection of the body center, for half slabs it
+//    is the point on the axis the slab starts from and `x` points outward
+//  - anchors : array of points, one per plane, each on its own slab's side of any bisector with a neighbor
+//  - halfSlab : true when slabs cover only the positive x side of their plane (Pie ribs)
+//  - reach : how far a half slab must extend from its origin to cover the body
+//  - trimNeighbors, cyclicNeighbors : whether consecutive slabs are trimmed against each other, and whether the
+//    last neighbors the first
+//  - slotDirectionForSlab : function(Plane) giving the slot direction against a parallel family, or undefined
+//  - slabs : filled by placeSlabs, one { query, plane, anchor } per slab
+// Inputs:
+//  - definition : the feature definition
+//  - referenceFrame : the slicing frame
+//  - bodyExtent : from measureBodyExtent
+// Returns: array of slice sets
+function generateSliceSets(context is Context, definition is map, referenceFrame is CoordSystem, bodyExtent is map) returns array
+{
+    const frameX = normalize(referenceFrame.xAxis);
+    const frameZ = normalize(referenceFrame.zAxis);
+    const noOffset = 0 * meter;
+    if (definition.slicingMode == SlicingMode.PANCAKE)
+    {
+        return [parallelSliceSet(context, "Z", referenceFrame.origin, frameZ, definition.planeSpacing, noOffset, definition.selectedBody, bodyExtent)];
+    }
+    if (definition.slicingMode == SlicingMode.PIE || definition.slicingMode == SlicingMode.BANANA)
+    {
+        var sliceSets = [];
+        if (definition.slicingMode == SlicingMode.PIE)
+        {
+            sliceSets = [pieRibSet(referenceFrame, definition.radialSliceCount, bodyExtent)];
         }
         else
         {
-            minDepth = min(minDepth, depthProjection);
-            maxDepth = max(maxDepth, depthProjection);
+            sliceSets = [bananaSliceSet(context, definition.curveEdges, definition.curveSpacing, frameZ, bodyExtent)];
         }
+        if (definition.crossMembers)
+        {
+            sliceSets = append(sliceSets, parallelSliceSet(context, "cross", referenceFrame.origin, frameZ, definition.planeSpacing, noOffset, definition.selectedBody, bodyExtent));
+        }
+        return sliceSets;
     }
-    
-    // Create a world-aligned bounding box body to intersect with (ensures properly sized slices)
-    const boundingBoxId = featureIdPrefix + setLabel + "BoundingBox";
-    
-    // Create axis-aligned box directly in world coordinates
-    fCuboid(context, boundingBoxId, {
-                "corner1" : worldBoundingBox.minCorner,
-                "corner2" : worldBoundingBox.maxCorner
-            });
-    
-    const boundingBoxBody = qCreatedBy(boundingBoxId, EntityType.BODY);
-    
-    // Calculate which plane indices are needed to cover the bounding box along the normal direction
-    const firstPlaneIndex = ceil(minDepth / planeSpacing);
-    const lastPlaneIndex = floor(maxDepth / planeSpacing);
-    
-    var planeCounter = 0;
+    if (definition.slicingMode == SlicingMode.WAFFLE)
+    {
+        return [
+                parallelSliceSet(context, "X", referenceFrame.origin, frameX, definition.planeSpacing, noOffset, definition.selectedBody, bodyExtent),
+                parallelSliceSet(context, "Y", referenceFrame.origin, cross(frameZ, frameX), definition.planeSpacing, noOffset, definition.selectedBody, bodyExtent)
+            ];
+    }
+    if (definition.slicingMode == SlicingMode.HONEYCOMB)
+    {
+        // Three vertical families with normals 60 degrees apart. The third family is offset by half a spacing: the
+        // three normals satisfy first + third = second, so a common crossing of all three families exists only
+        // when the offsets sum to a multiple of the spacing, and the half-spacing offset rules that out.
+        const axis = line(referenceFrame.origin, frameZ);
+        const secondNormal = normalize(rotationAround(axis, 60 * degree).linear * frameX);
+        const thirdNormal = normalize(rotationAround(axis, 120 * degree).linear * frameX);
+        return [
+                parallelSliceSet(context, "A", referenceFrame.origin, frameX, definition.planeSpacing, noOffset, definition.selectedBody, bodyExtent),
+                parallelSliceSet(context, "B", referenceFrame.origin, secondNormal, definition.planeSpacing, noOffset, definition.selectedBody, bodyExtent),
+                parallelSliceSet(context, "C", referenceFrame.origin, thirdNormal, definition.planeSpacing, definition.planeSpacing / 2, definition.selectedBody, bodyExtent)
+            ];
+    }
+    throw regenError("Unknown slicing mode.");
+}
+
+// Planes perpendicular to `normal` at depths `offset + k * planeSpacing` from `anchorOrigin`, for every integer k
+// that lands inside the body's extent along the normal.
+// Inputs:
+//  - label : set label
+//  - anchorOrigin : the point the depths are measured from, in world coordinates
+//  - normal : unit slab normal in world coordinates
+//  - planeSpacing : distance between planes
+//  - offset : depth of the k = 0 plane from the anchor
+//  - body : the body being sliced
+//  - bodyExtent : from measureBodyExtent
+// Returns: a parallel slice set
+function parallelSliceSet(context is Context, label is string, anchorOrigin is Vector, normal is Vector, planeSpacing is ValueWithUnits, offset is ValueWithUnits, body is Query, bodyExtent is map) returns map
+{
+    const depthFrame = coordSystem(plane(anchorOrigin, normal));
+    const depthBox = evBox3d(context, { "topology" : body, "cSys" : depthFrame, "tight" : true });
+    const firstPlaneIndex = ceil((depthBox.minCorner[2] - offset) / planeSpacing);
+    const lastPlaneIndex = floor((depthBox.maxCorner[2] - offset) / planeSpacing);
+    var planes = [];
     for (var planeIndex = firstPlaneIndex; planeIndex <= lastPlaneIndex; planeIndex += 1)
     {
-        const planeDepth = planeIndex * planeSpacing;
-        
-        // Calculate the plane origin in reference frame coordinates
-        // Position slice plane at correct depth along normal, centered on bounding box
-        const sliceOrigin = boxCenter + (normalVector * (planeDepth - dot(boxCenter, normalVector)));
-        
-        // Create the plane and transform it to world coordinates
-        // Use the input upVector for plane orientation
-        const localPlane = plane(sliceOrigin, normalVector, upVector);
-        const slicePlane = referenceFrameToWorldTransform * localPlane;
-        
-        const sliceId = featureIdPrefix + setLabel + planeCounter;
-        const extrusionDirectionWorld = referenceFrameToWorldTransform.linear * normalVector;
-        
-        generateSliceSheet(context, sliceId, slicePlane, boundingBoxBody, extrusionDirectionWorld, materialThickness);
-        
-        slicePlanes = append(slicePlanes, slicePlane);
-        sliceIds = append(sliceIds, sliceId);
-        planeCounter += 1;
+        const pointOnPlane = anchorOrigin + (offset + planeIndex * planeSpacing) * normal;
+        planes = append(planes, slabMidPlane(pointOnPlane, normal, bodyExtent.center));
     }
-    
-    // Clean up the bounding box body after all slices are generated
-    opDeleteBodies(context, featureIdPrefix + setLabel + "cleanupBoundingBox", {
-                "entities" : boundingBoxBody
-            });
-    
     return {
-        "slicePlanes" : slicePlanes,
-        "sliceIds" : sliceIds,
-        "setLabel" : setLabel,
-        "normalVector" : normalVector,
-        "upVector" : upVector
-    };
-}
-
-// Trim an array of slice sets to the target body, removing any slices that don't intersect.
-// Generic function that works with an arbitrary number of slice sets with any orientations.
-// Inputs:
-//  - context : Execution context
-//  - featureIdPrefix : Base id for operations
-//  - sliceSets : Array of slice set result maps, each containing { sliceIds, setLabel, ... }
-//  - targetBody : Body query representing the part being sliced
-// Returns: Array of trimmed slice sets with the same structure as input, containing only valid slice IDs
-export function trimSliceSetsToSolid(context is Context, featureIdPrefix is Id, sliceSets is array, targetBody is Query) returns array
-{
-    var trimmedSliceSets = [] as array;
-    
-    // Build queries for all slice bodies across all sets
-    var allSliceBodiesArray = [] as array;
-    for (var sliceSet in sliceSets)
-    {
-        const setBodies = qUnion(mapArray(sliceSet.sliceIds, function(sliceId)
-                {
-                    return qCreatedBy(sliceId + "extrudeSlice", EntityType.BODY);
-                }));
-        allSliceBodiesArray = append(allSliceBodiesArray, setBodies);
-    }
-    const allSliceBodies = qUnion(allSliceBodiesArray);
-    
-    // Perform single batch SUBTRACT_COMPLEMENT operation for all slices at once
-    // This preserves attributes and is much more efficient than iterative operations
-    opBoolean(context, featureIdPrefix + "batchIntersection", {
-                "tools" : targetBody,
-                "targets" : allSliceBodies,
-                "operationType" : BooleanOperationType.SUBTRACT_COMPLEMENT,
-                "keepTools" : true
-            });
-    
-    // Check each slice in each set to see if it survived and has valid caps
-    for (var sliceSet in sliceSets)
-    {
-        var validSliceIds = [] as array;
-        const originalSliceIds = sliceSet.sliceIds;
-        
-        for (var sliceIndex = 0; sliceIndex < size(originalSliceIds); sliceIndex += 1)
-        {
-            const sliceId = originalSliceIds[sliceIndex];
-            const sliceBody = qCreatedBy(sliceId + "extrudeSlice", EntityType.BODY);
-            
-            if (!isQueryEmpty(context, sliceBody))
-            {
-                // Verify START/END caps still exist using cap entity queries
-                const startCapQuery = qCapEntity(sliceId + "extrudeSlice", CapType.START, EntityType.FACE);
-                const endCapQuery = qCapEntity(sliceId + "extrudeSlice", CapType.END, EntityType.FACE);
-                const remainingStartCaps = evaluateQuery(context, startCapQuery);
-                const remainingEndCaps = evaluateQuery(context, endCapQuery);
-                
-                // Delete body if we don't have at least one face of each cap type
-                if (size(remainingStartCaps) == 0 || size(remainingEndCaps) == 0)
-                {
-                    opDeleteBodies(context, featureIdPrefix + "delete" + sliceSet.setLabel + "Slice" + sliceIndex, {
-                                "entities" : sliceBody
-                            });
-                    continue;
-                }
-                
-                // Store the slice ID for later robust cap querying
-                validSliceIds = append(validSliceIds, sliceId);
-            }
-        }
-        
-        // Create a trimmed slice set with the same metadata but only valid slice IDs
-        // Use proper object copying to avoid modifying the original sliceSet
-        var trimmedSet = {
-            "sliceIds" : validSliceIds,
-            "slicePlanes" : sliceSet.slicePlanes,
-            "setLabel" : sliceSet.setLabel,
-            "normalVector" : sliceSet.normalVector,
-            "upVector" : sliceSet.upVector
+            "label" : label,
+            "isParallel" : true,
+            "normal" : normal,
+            "spacing" : planeSpacing,
+            "planes" : planes,
+            "halfSlab" : false,
+            "trimNeighbors" : false,
+            "slabs" : []
         };
-        trimmedSliceSets = append(trimmedSliceSets, trimmedSet);
-    }
-    
-    return trimmedSliceSets;
 }
 
-// Generate slots between multiple slice sets where they intersect.
-// Generic function that can handle N slice sets with arbitrary orientations.
-// NOTE: Current implementation handles the two perpendicular slice set case directly.
-// Future: Implement generic N-set slotting with configurable pairing strategies.
+// Half-ribs radiating from the frame Z axis: `planeCount` planes containing the axis, spread by equal angles over
+// 180 degrees, each contributing two half-slabs that start at the axis and point in opposite directions. The
+// half-ribs are ordered by angle around the axis with their normals rotating consistently, so consecutive entries
+// are angular neighbors and the last neighbors the first. Against a parallel family the slot direction of a rib
+// is its own outward direction.
 // Inputs:
-//  - context : Execution context
-//  - featureIdPrefix : Base id for operations
-//  - sliceSets : Array of trimmed slice sets with metadata (sliceIds, normalVector, etc.)
-//  - referenceFrame : Coordinate system for splitting operations
-// Returns: None (modifies slice bodies in place)
-export function generateSlotsForSliceSets(context is Context, featureIdPrefix is Id, sliceSets is array, referenceFrame is CoordSystem)
+//  - referenceFrame : slicing frame; its Z axis is the radial axis
+//  - planeCount : number of planes through the axis
+//  - bodyExtent : from measureBodyExtent
+// Returns: a non-parallel slice set of half slabs
+function pieRibSet(referenceFrame is CoordSystem, planeCount is number, bodyExtent is map) returns map
 {
-    // Handle the common case of exactly 2 perpendicular slice sets
-    if (size(sliceSets) == 2)
+    const frameZ = normalize(referenceFrame.zAxis);
+    const axis = line(referenceFrame.origin, frameZ);
+    const axisPoint = project(axis, bodyExtent.center);
+    var planes = [];
+    var anchors = [];
+    for (var ribIndex = 0; ribIndex < 2 * planeCount; ribIndex += 1)
     {
-        const set0SliceIds = sliceSets[0].sliceIds;
-        const set1SliceIds = sliceSets[1].sliceIds;
-        
-        var set0CopyIds = [] as array;
-        var set1CopyIds = [] as array;
-        var splitPlaneIds = [] as array;
-        var splitIds = [] as array;
-
-        // 1. Create Copies of both slice sets
-        for (var set0Index = 0; set0Index < size(set0SliceIds); set0Index += 1)
-        {
-            const sliceBody = qCreatedBy(set0SliceIds[set0Index] + "extrudeSlice", EntityType.BODY);
-            if (!isQueryEmpty(context, sliceBody))
-            {
-                const copyId = featureIdPrefix + "slotCopy" + sliceSets[0].setLabel + set0Index;
-                opPattern(context, copyId, {
-                            "entities" : sliceBody,
-                            "transforms" : [identityTransform()],
-                            "instanceNames" : ["1"]
-                        });
-                set0CopyIds = append(set0CopyIds, copyId);
-            }
-        }
-
-        for (var set1Index = 0; set1Index < size(set1SliceIds); set1Index += 1)
-        {
-            const sliceBody = qCreatedBy(set1SliceIds[set1Index] + "extrudeSlice", EntityType.BODY);
-            if (!isQueryEmpty(context, sliceBody))
-            {
-                const copyId = featureIdPrefix + "slotCopy" + sliceSets[1].setLabel + set1Index;
-                opPattern(context, copyId, {
-                            "entities" : sliceBody,
-                            "transforms" : [identityTransform()],
-                            "instanceNames" : ["1"]
-                        });
-                set1CopyIds = append(set1CopyIds, copyId);
-            }
-        }
-
-        const copiedSet0Slices = qUnion(mapArray(set0CopyIds, function(copyId)
+        const rotation = rotationAround(axis, (ribIndex * 180 / planeCount) * degree);
+        const normal = normalize(rotation.linear * referenceFrame.xAxis);
+        const outward = normalize(cross(frameZ, normal));
+        planes = append(planes, plane(axisPoint, normal, outward));
+        anchors = append(anchors, axisPoint + bodyExtent.radius * outward);
+    }
+    return {
+            "label" : "rib",
+            "isParallel" : false,
+            "planes" : planes,
+            "anchors" : anchors,
+            "halfSlab" : true,
+            "reach" : bodyExtent.radius + norm(bodyExtent.center - axisPoint),
+            "trimNeighbors" : true,
+            "cyclicNeighbors" : true,
+            "slotDirectionForSlab" : function(slabPlane is Plane)
                 {
-                    return qCreatedBy(copyId, EntityType.BODY);
-                }));
-        const copiedSet1Slices = qUnion(mapArray(set1CopyIds, function(copyId)
+                    return slabPlane.x;
+                },
+            "slabs" : []
+        };
+}
+
+// Planes perpendicular to a path at equal arc-length spacing from its start. On a closed path the final sample is
+// dropped when it would coincide with the first. Consecutive slabs are neighbors for trimming, cyclically on a
+// closed path. Against a parallel family the slot direction of a slab is sideways across the path, the cross
+// product of the slab normal with the family normal.
+// Inputs:
+//  - curveEdges : edges forming one connected path
+//  - curveSpacing : arc length between slices
+//  - crossMemberNormal : unit normal of the cross member family
+//  - bodyExtent : from measureBodyExtent
+// Returns: a non-parallel slice set
+function bananaSliceSet(context is Context, curveEdges is Query, curveSpacing is ValueWithUnits, crossMemberNormal is Vector, bodyExtent is map) returns map
+{
+    const curvePath = try(constructPath(context, curveEdges));
+    if (curvePath == undefined)
+    {
+        throw regenError("The selected edges must form one connected path.", ["curveEdges"]);
+    }
+    const pathLength = evPathLength(context, curvePath);
+    var sliceCount = floor(pathLength / curveSpacing) + 1;
+    if (curvePath.closed && (sliceCount - 1) * curveSpacing > pathLength - TOLERANCE.zeroLength * meter)
+    {
+        sliceCount -= 1;
+    }
+    var parameters = makeArray(sliceCount);
+    for (var sliceIndex = 0; sliceIndex < sliceCount; sliceIndex += 1)
+    {
+        parameters[sliceIndex] = min(1, (sliceIndex * curveSpacing) / pathLength);
+    }
+    const tangentLines = evPathTangentLines(context, curvePath, parameters).tangentLines;
+    var planes = [];
+    var anchors = [];
+    for (var tangentLine in tangentLines)
+    {
+        planes = append(planes, slabMidPlane(tangentLine.origin, normalize(tangentLine.direction), bodyExtent.center));
+        anchors = append(anchors, tangentLine.origin);
+    }
+    return {
+            "label" : "curve",
+            "isParallel" : false,
+            "planes" : planes,
+            "anchors" : anchors,
+            "halfSlab" : false,
+            "trimNeighbors" : true,
+            "cyclicNeighbors" : curvePath.closed,
+            "slotDirectionForSlab" : function(slabPlane is Plane)
                 {
-                    return qCreatedBy(copyId, EntityType.BODY);
-                }));
-
-        // 2. Generate Intersection Geometry (Subtract Complement)
-        opBoolean(context, featureIdPrefix + "BatchCrossSlots", {
-                    "tools" : copiedSet0Slices,
-                    "targets" : copiedSet1Slices,
-                    "operationType" : BooleanOperationType.SUBTRACT_COMPLEMENT,
-                    "keepTargets" : true
-                });
-
-        var splitToolsForSet0 = [] as array;
-        var splitToolsForSet1 = [] as array;
-
-        // 3. Evaluate Intersections and Split them
-        var intersectionCells = evaluateQuery(context, copiedSet1Slices);
-        var cellIndex = 0;
-        for (var intersectionCell in intersectionCells)
-        {
-            var allIntersectionEdges = evaluateQuery(context, qGeometry(qOwnedByBody(intersectionCell, EntityType.EDGE), GeometryType.LINE));
-            var zCoordinateAccumulator = 0 * millimeter;
-            var numberOfAlignedEdges = 0;
-
-            for (var intersectionEdge in allIntersectionEdges)
-            {
-                try
-                {
-                    var evaluatedEdgeLine = evLine(context, {
-                            "edge" : intersectionEdge
-                        });
-                    if (abs(dot(evaluatedEdgeLine.direction, referenceFrame.zAxis)) > .9999)
+                    const sideways = cross(slabPlane.normal, crossMemberNormal);
+                    if (norm(sideways) < TOLERANCE.zeroAngle)
                     {
-                        var edgeTangentLine = evEdgeTangentLine(context, {
-                                "edge" : intersectionEdge,
-                                "parameter" : .5
-                            });
-                        numberOfAlignedEdges += 1;
-                        zCoordinateAccumulator += dot(edgeTangentLine.origin, referenceFrame.zAxis);
+                        return undefined;
                     }
-                }
-            }
-
-            if (numberOfAlignedEdges == 0)
-            {
-                cellIndex += 1;
-                continue;
-            }
-
-            var slicePlaneOrigin = (referenceFrame.zAxis * zCoordinateAccumulator / numberOfAlignedEdges) / squaredNorm(referenceFrame.zAxis);
-            var slicePlane = plane(slicePlaneOrigin, referenceFrame.zAxis);
-            const planeId = featureIdPrefix + "intersection" + cellIndex + "plane";
-            opPlane(context, planeId, {
-                        "plane" : slicePlane
-                    });
-            const splitId = featureIdPrefix + "intersection" + cellIndex + "split";
-            opSplitPart(context, splitId, {
-                        "targets" : intersectionCell,
-                        "tool" : qCreatedBy(planeId, EntityType.BODY)
-                    });
-
-            splitToolsForSet0 = append(splitToolsForSet0, qFarthestAlong(qOwnerBody(qCreatedBy(splitId)), referenceFrame.zAxis));
-            splitToolsForSet1 = append(splitToolsForSet1, qFarthestAlong(qOwnerBody(qCreatedBy(splitId)), -referenceFrame.zAxis));
-
-            splitPlaneIds = append(splitPlaneIds, planeId);
-            splitIds = append(splitIds, splitId);
-
-            cellIndex += 1;
-        }
-
-        // 4. Perform Final Subtraction on Original Slices
-        const originalSet0Slices = qUnion(mapArray(set0SliceIds, function(id)
-                {
-                    return qCreatedBy(id + "extrudeSlice", EntityType.BODY);
-                }));
-
-        const originalSet1Slices = qUnion(mapArray(set1SliceIds, function(id)
-                {
-                    return qCreatedBy(id + "extrudeSlice", EntityType.BODY);
-                }));
-
-        if (size(splitToolsForSet0) > 0)
-        {
-            opBoolean(context, featureIdPrefix + "boolean" + sliceSets[0].setLabel + "Slots", {
-                        "tools" : qUnion(splitToolsForSet0),
-                        "targets" : originalSet0Slices,
-                        "operationType" : BooleanOperationType.SUBTRACTION
-                    });
-        }
-
-        if (size(splitToolsForSet1) > 0)
-        {
-            opBoolean(context, featureIdPrefix + "boolean" + sliceSets[1].setLabel + "Slots", {
-                        "tools" : qUnion(splitToolsForSet1),
-                        "targets" : originalSet1Slices,
-                        "operationType" : BooleanOperationType.SUBTRACTION
-                    });
-        }
-
-        const splitPlanes = qUnion(mapArray(splitPlaneIds, function(splitPlaneId)
-                {
-                    return qCreatedBy(splitPlaneId, EntityType.BODY);
-                }));
-        const splitBodies = qUnion(mapArray(splitIds, function(splitId)
-                {
-                    return qCreatedBy(splitId, EntityType.BODY);
-                }));
-
-        opDeleteBodies(context, featureIdPrefix + "deleteCrossSlotHelpers", {
-                    "entities" : qUnion([copiedSet0Slices, copiedSet1Slices, splitPlanes, splitBodies])
-                });
-    }
-    else if (size(sliceSets) != 2)
-    {
-        // N-set slot generation not yet implemented
-        // For now, slices will be created without cross-slots when using non-standard configurations
-        // This is acceptable for single-set or 3+ set scenarios where slotting logic differs
-        // TODO: Implement generic N-set slot generation when needed for curve-based slicing
-    }
+                    return normalize(sideways);
+                },
+            "slabs" : []
+        };
 }
 
-// Generate a single slice body by intersecting a construction plane with the bounding box to create
-// a closed profile curve, filling the curve to create a surface, and extruding to the material thickness.
-// The resulting slice body has START and END cap faces tagged with attributes for later processing.
+// Plane through `pointOnPlane` with the given normal, with its origin moved to the projection of the body center
+// so that a slab square centered on the origin covers the whole section.
 // Inputs:
-//  - sliceId : Unique Id prefix for all operations in this function
-//  - slicePlane : Plane definition representing the slice location and orientation
-//  - boundingBoxBody : Query for the bounding box body to intersect with
-//  - extrusionDirection : Direction vector for the slice thickening (perpendicular to slice plane)
-//  - materialThickness : Extrusion depth matching the stock thickness
-// Returns: none
-export function generateSliceSheet(context is Context, sliceId is Id, slicePlane is Plane, boundingBoxBody is Query, extrusionDirection is Vector, materialThickness is ValueWithUnits)
+//  - pointOnPlane : any point of the plane
+//  - normal : unit normal
+//  - bodyCenter : world-space center of the body
+// Returns: Plane
+function slabMidPlane(pointOnPlane is Vector, normal is Vector, bodyCenter is Vector) returns Plane
 {
-    // Create a construction plane at the slice location
-    // Planes are infinite, so size parameters are just for UI visualization
-    opPlane(context, sliceId + "plane", {
-                "plane" : slicePlane
+    const anchoredPlane = plane(pointOnPlane, normal);
+    return plane(project(anchoredPlane, bodyCenter), anchoredPlane.normal, anchoredPlane.x);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Slab placement and trimming
+// ---------------------------------------------------------------------------------------------------------------
+
+// Creates every slab of every set from one or two seed sheets and one pattern per seed. The full seed is a square
+// of half-side radius plus one thickness centered on the world origin; the half seed covers only positive x out to
+// the sets' reach plus one thickness. Both are extruded half a thickness to each side of the XY plane with both
+// caps tagged. Each slab's transform carries its seed from the world origin onto its mid-plane. The per-slab
+// queries are anchored on the pattern instance and on tracking of its faces, so they keep resolving to whatever
+// the later booleans leave of the slab, restricted to solid bodies that are not tagged helpers.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - sliceSets : slice sets with their planes
+//  - bodyExtent : from measureBodyExtent
+//  - materialThickness : slab thickness
+// Returns: the slice sets with `slabs` filled in
+function placeSlabs(context is Context, nextOperationId is function, sliceSets is array, bodyExtent is map, materialThickness is ValueWithUnits) returns array
+{
+    var needsFullSeed = false;
+    var halfReach = 0 * meter;
+    for (var sliceSet in sliceSets)
+    {
+        if (sliceSet.halfSlab == true)
+        {
+            halfReach = max(halfReach, sliceSet.reach);
+        }
+        else
+        {
+            needsFullSeed = true;
+        }
+    }
+    const halfSide = bodyExtent.radius + materialThickness;
+    var seeds = {};
+    if (needsFullSeed)
+    {
+        seeds.full = createSeedSlab(context, nextOperationId, -halfSide, halfSide, halfSide, materialThickness);
+    }
+    if (halfReach > 0 * meter)
+    {
+        seeds.half = createSeedSlab(context, nextOperationId, 0 * meter, halfReach + materialThickness, halfReach + materialThickness, materialThickness);
+    }
+
+    var transformsBySeed = { "full" : [], "half" : [] };
+    var namesBySeed = { "full" : [], "half" : [] };
+    for (var sliceSet in sliceSets)
+    {
+        const seedKind = seedKindOf(sliceSet);
+        for (var planeIndex = 0; planeIndex < size(sliceSet.planes); planeIndex += 1)
+        {
+            transformsBySeed[seedKind] = append(transformsBySeed[seedKind], toWorld(coordSystem(sliceSet.planes[planeIndex])));
+            namesBySeed[seedKind] = append(namesBySeed[seedKind], sliceSet.label ~ planeIndex);
+        }
+    }
+    var patternIds = {};
+    for (var seedKind in ["full", "half"])
+    {
+        if (size(transformsBySeed[seedKind]) > 0)
+        {
+            patternIds[seedKind] = nextOperationId("placeSlabs");
+            opPattern(context, patternIds[seedKind], {
+                        "entities" : seeds[seedKind],
+                        "transforms" : transformsBySeed[seedKind],
+                        "instanceNames" : namesBySeed[seedKind]
+                    });
+        }
+    }
+    for (var seedKind in ["full", "half"])
+    {
+        if (seeds[seedKind] != undefined)
+        {
+            deleteBodiesIfAny(context, nextOperationId("deleteSeedSlab"), seeds[seedKind]);
+        }
+    }
+
+    var placedSets = [];
+    for (var sliceSet in sliceSets)
+    {
+        const patternId = patternIds[seedKindOf(sliceSet)];
+        var slabs = [];
+        for (var planeIndex = 0; planeIndex < size(sliceSet.planes); planeIndex += 1)
+        {
+            const instance = qPatternInstances(patternId, sliceSet.label ~ planeIndex, EntityType.BODY);
+            const instanceFaces = qOwnedByBody(instance, EntityType.FACE);
+            const descendants = qUnion([instance, qOwnerBody(qUnion([instanceFaces, startTracking(context, instanceFaces)]))]);
+            const slabQuery = qSubtraction(qBodyType(descendants, BodyType.SOLID), qHasAttribute(HELPER_ATTRIBUTE));
+            var anchor = sliceSet.planes[planeIndex].origin;
+            if (sliceSet.anchors != undefined)
+            {
+                anchor = sliceSet.anchors[planeIndex];
+            }
+            slabs = append(slabs, { "query" : slabQuery, "plane" : sliceSet.planes[planeIndex], "anchor" : anchor });
+        }
+        var placedSet = sliceSet;
+        placedSet.slabs = slabs;
+        placedSets = append(placedSets, placedSet);
+    }
+    return placedSets;
+}
+
+// Which seed a set's slabs are patterned from.
+function seedKindOf(sliceSet is map) returns string
+{
+    if (sliceSet.halfSlab == true)
+    {
+        return "half";
+    }
+    return "full";
+}
+
+// One seed sheet: a rectangle from `minX` to `maxX` and from `-halfHeight` to `halfHeight` on the XY plane,
+// extruded half a thickness to each side, with the start cap (negative Z) and end cap (positive Z) tagged.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - minX, maxX, halfHeight : rectangle extents
+//  - materialThickness : slab thickness
+// Returns: the seed body
+function createSeedSlab(context is Context, nextOperationId is function, minX is ValueWithUnits, maxX is ValueWithUnits, halfHeight is ValueWithUnits, materialThickness is ValueWithUnits) returns Query
+{
+    const seedId = nextOperationId("seedSlab");
+    const sketchId = seedId + "sketch";
+    const seedSketch = newSketchOnPlane(context, sketchId, { "sketchPlane" : XY_PLANE });
+    skRectangle(seedSketch, "rectangle", {
+                "firstCorner" : vector(minX, -halfHeight),
+                "secondCorner" : vector(maxX, halfHeight)
             });
-    
-    const constructionPlane = qCreatedBy(sliceId + "plane", EntityType.BODY);
-    const planeFace = qOwnedByBody(constructionPlane, EntityType.FACE);
-    
-    // Get all faces from the bounding box body
-    const boundingBoxFaces = qOwnedByBody(boundingBoxBody, EntityType.FACE);
-    
-    // Create intersection curves where the plane intersects the bounding box
-    try
-    {
-        opIntersectFaces(context, sliceId + "intersect", {
-                    "tools" : planeFace,
-                    "targets" : boundingBoxFaces
-                });
-    }
-    catch
-    {
-        // No intersection found - clean up and skip this slice
-        opDeleteBodies(context, sliceId + "cleanupPlane", {
-                    "entities" : constructionPlane
-                });
-        return;
-    }
-    
-    const intersectionCurveBodies = qCreatedBy(sliceId + "intersect", EntityType.BODY);
-    
-    // Check if any intersection curves were created
-    if (isQueryEmpty(context, intersectionCurveBodies))
-    {
-        opDeleteBodies(context, sliceId + "cleanupPlane2", {
-                    "entities" : constructionPlane
-                });
-        return;
-    }
-    
-    // The intersection creates wire bodies - opFillSurface needs edges from those wire bodies
-    // that form closed loops (which plane-box intersections produce)
-    opFillSurface(context, sliceId + "fillSurface", {
-                "edgesG0" : qOwnedByBody(intersectionCurveBodies, EntityType.EDGE)
-            });
-    
-    const filledSurface = qCreatedBy(sliceId + "fillSurface", EntityType.FACE);
-    const filledSurfaceBody = qCreatedBy(sliceId + "fillSurface", EntityType.BODY);
-    
-    // Extrude the filled surface to create the slice body
-    opExtrude(context, sliceId + "extrudeSlice", {
-                "entities" : filledSurface,
-                "direction" : extrusionDirection,
+    skSolve(seedSketch);
+    const extrudeId = seedId + "extrude";
+    opExtrude(context, extrudeId, {
+                "entities" : qSketchRegion(sketchId),
+                "direction" : Z_DIRECTION,
                 "endBound" : BoundingType.BLIND,
                 "endDepth" : materialThickness / 2,
                 "startBound" : BoundingType.BLIND,
                 "startDepth" : materialThickness / 2
             });
-    
-    const sliceBody = qCreatedBy(sliceId + "extrudeSlice", EntityType.BODY);
-    
-    // Tag the START cap face with an attribute
-    const startCapFace = qCapEntity(sliceId + "extrudeSlice", CapType.START, EntityType.FACE);
     setAttribute(context, {
-                "entities" : startCapFace,
-                "name" : "laserItStartCap",
+                "entities" : qCapEntity(extrudeId, CapType.START, EntityType.FACE),
+                "name" : START_CAP_ATTRIBUTE,
                 "attribute" : true
             });
-    
-    // Tag the END cap face with an attribute
-    const endCapFace = qCapEntity(sliceId + "extrudeSlice", CapType.END, EntityType.FACE);
     setAttribute(context, {
-                "entities" : endCapFace,
-                "name" : "laserItEndCap",
+                "entities" : qCapEntity(extrudeId, CapType.END, EntityType.FACE),
+                "name" : END_CAP_ATTRIBUTE,
                 "attribute" : true
             });
-    
-    // Clean up temporary geometry including the filled surface body
-    opDeleteBodies(context, sliceId + "cleanupTemp", {
-                "entities" : qUnion([constructionPlane, intersectionCurveBodies, filledSurfaceBody])
+    deleteBodiesIfAny(context, seedId + "deleteSketch", qCreatedBy(sketchId, EntityType.BODY));
+    return qCreatedBy(extrudeId, EntityType.BODY);
+}
+
+// Trims each slab of a set against the bisector planes between it and its neighbors in the set's order, so that
+// slabs of one family that cross each other, ribs at the axis or curve slabs inside a bend, partition the space
+// between them instead of overlapping. The bisector of two crossing planes passes through their intersection
+// line with the sum of their normals as its normal; each slab keeps the side that holds its anchor point. The
+// cut faces are oblique through the thickness and normalization removes them, which leaves each rib ending where
+// its full thickness first fits inside its wedge.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - sliceSet : a placed set with `trimNeighbors` set
+function resolveNeighborOverlaps(context is Context, nextOperationId is function, sliceSet is map)
+{
+    const slabCount = size(sliceSet.slabs);
+    if (slabCount < 2)
+    {
+        return;
+    }
+    var pairCount = slabCount - 1;
+    if (sliceSet.cyclicNeighbors == true)
+    {
+        pairCount = slabCount;
+    }
+    for (var pairIndex = 0; pairIndex < pairCount; pairIndex += 1)
+    {
+        const first = sliceSet.slabs[pairIndex];
+        const second = sliceSet.slabs[(pairIndex + 1) % slabCount];
+        const crossingLine = intersection(first.plane, second.plane);
+        const summedNormals = first.plane.normal + second.plane.normal;
+        if (crossingLine == undefined || norm(summedNormals) < TOLERANCE.zeroAngle)
+        {
+            continue;
+        }
+        const bisector = plane(crossingLine.origin, normalize(summedNormals));
+        keepAnchorSide(context, nextOperationId, first, bisector);
+        keepAnchorSide(context, nextOperationId, second, bisector);
+    }
+}
+
+// Splits one slab by a plane and keeps the side holding the slab's anchor. Nothing happens when the plane does
+// not touch the slab.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - slab : { query, plane, anchor }
+//  - bisector : the splitting plane, in either orientation
+function keepAnchorSide(context is Context, nextOperationId is function, slab is map, bisector is Plane)
+{
+    var orientedBisector = bisector;
+    if (dot(bisector.normal, slab.anchor - bisector.origin) < 0)
+    {
+        orientedBisector = plane(bisector.origin, -bisector.normal);
+    }
+    if (isQueryEmpty(context, qIntersectsPlane(slab.query, orientedBisector)))
+    {
+        return;
+    }
+    opSplitPart(context, nextOperationId("trimNeighborOverlap"), {
+                "targets" : slab.query,
+                "tool" : orientedBisector,
+                "keepType" : SplitOperationKeepType.KEEP_FRONT
             });
 }
 
-// Normalize slice geometry for laser cutting by projecting non-cap faces onto the START cap face and subtracting.
-// This function processes each body independently, using the START cap face (identified by attribute)
-// as the projection target. Non-cap faces (excluding START/END caps and vertical walls) are projected
-// onto the START cap and the thickened projection is subtracted.
-// This ensures all output geometry can be laser cut flat without overhangs.
+// Reduces every slab to the material it shares with the body in one boolean. Slabs that miss the body vanish and
+// slabs the body crosses more than once become several pieces, all still reachable through their slab query.
 // Inputs:
-//  - idPrefix : Id prefix used for created helper operations
-//  - sliceBodies : Query for bodies to normalize
-//  - materialThickness : Thickness used when removing projected material
-// Returns: none
-export function normalizeSliceGeometryForLasercutting(context is Context, idPrefix is Id, sliceBodies is Query, materialThickness is ValueWithUnits)
+//  - nextOperationId : the feature's id generator
+//  - sliceSets : placed slice sets
+//  - body : the body being sliced, which is kept
+function trimSlabsToBody(context is Context, nextOperationId is function, sliceSets is array, body is Query)
 {
-    // Process each body independently using the START cap face marked with an attribute
-    var bodyArray = evaluateQuery(context, sliceBodies);
-    var bodyCounter = 0;
-
-    for (var body in bodyArray)
-    {
-        const bodyId = idPrefix + "Body" + bodyCounter;
-
-        // Find all faces on this body
-        const bodyFaces = qOwnedByBody(body, EntityType.FACE);
-        const totalFaces = size(evaluateQuery(context, bodyFaces));
-
-        // Get the START cap faces on this body using the attribute
-        const startCapFacesOnBody = qIntersection([qHasAttribute(bodyFaces, "laserItStartCap"), bodyFaces]);
-        const startCapFacesArray = evaluateQuery(context, startCapFacesOnBody);
-
-        // Verify we have at least one START cap face
-        if (size(startCapFacesArray) == 0)
-        {
-            bodyCounter += 1;
-            continue;
-        }
-
-        // Use the first START cap face as the projection target
-        const primaryCapFace = startCapFacesArray[0];
-
-        // Get the plane definition from the START cap face
-        var targetPlane = evPlane(context, {
-                "face" : primaryCapFace
+    opBoolean(context, nextOperationId("trimSlabsToBody"), {
+                "tools" : body,
+                "targets" : allSlabBodies(sliceSets),
+                "operationType" : BooleanOperationType.SUBTRACT_COMPLEMENT,
+                "keepTools" : true
             });
+}
 
-        // Identify "Good" faces (don't need normalization):
-        // - START cap faces (identified by attribute)
-        const startCapFaces = qHasAttribute(bodyFaces, "laserItStartCap");
-        // - END cap faces (identified by attribute)
-        const endCapFaces = qHasAttribute(bodyFaces, "laserItEndCap");
-        // - Vertical cut walls (parallel to the START cap's normal vector)
-        const verticalWallFaces = qFacesParallelToDirection(bodyFaces, targetPlane.normal);
-
-        // Combine START caps, END caps, and vertical walls into a "skip list"
-        const validFaces = qUnion([startCapFaces, endCapFaces, verticalWallFaces]);
-
-        // Subtract valid faces from all faces to find non-cap, non-vertical faces that need projection
-        const nonNormalFaces = qSubtraction(bodyFaces, validFaces);
-
-        const nonNormalFacesCount = size(evaluateQuery(context, nonNormalFaces));
-
-        // Check for null case (nothing to normalize)
-        if (isQueryEmpty(context, nonNormalFaces))
+// Union of every slab query across the slice sets.
+function allSlabBodies(sliceSets is array) returns Query
+{
+    var slabQueries = [];
+    for (var sliceSet in sliceSets)
+    {
+        for (var slab in sliceSet.slabs)
         {
-            bodyCounter += 1;
-            continue;
+            slabQueries = append(slabQueries, slab.query);
         }
+    }
+    return qUnion(slabQueries);
+}
 
-        // Create a construction plane at the target plane location for projection
-        const projectionPlaneId = bodyId + "projectionPlane";
-        opPlane(context, projectionPlaneId, { "plane" : targetPlane });
-        const projectionTarget = qCreatedBy(projectionPlaneId, EntityType.FACE);
-
-        // Extract surfaces from faces to normalize
-        const extractedOutlineToolsId = bodyId + "extract";
-        opExtractSurface(context, extractedOutlineToolsId, {
-                    "faces" : nonNormalFaces,
-                    "offset" : 0 * meter
-                });
-
-        const extractedOutlineTools = qCreatedBy(extractedOutlineToolsId, EntityType.BODY);
-
-        // Project onto the construction plane
-        const outlineId = bodyId + "outline";
-
-        try
+// Deletes every slab piece that lacks a start cap face or an end cap face, since such a piece never spans the full
+// material thickness. Runs after trimming and again after normalization, where it removes the thin islands a
+// subtraction can leave behind.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - sliceSets : placed slice sets
+function deleteSlabPiecesWithoutBothCaps(context is Context, nextOperationId is function, sliceSets is array)
+{
+    var partialPieces = [];
+    for (var piece in evaluateQuery(context, allSlabBodies(sliceSets)))
+    {
+        const pieceFaces = qOwnedByBody(piece, EntityType.FACE);
+        if (isQueryEmpty(context, qHasAttribute(pieceFaces, START_CAP_ATTRIBUTE)) ||
+            isQueryEmpty(context, qHasAttribute(pieceFaces, END_CAP_ATTRIBUTE)))
         {
-            opCreateOutline(context, outlineId, {
-                        "tools" : extractedOutlineTools,
-                        "target" : projectionTarget
+            partialPieces = append(partialPieces, piece);
+        }
+    }
+    if (size(partialPieces) > 0)
+    {
+        deleteBodiesIfAny(context, nextOperationId("deletePartialThicknessPieces"), qUnion(partialPieces));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Tool boxes
+// ---------------------------------------------------------------------------------------------------------------
+
+// A one meter cube at the world origin. Tool boxes are non-rigid pattern instances of it: each transform scales
+// the cube to a box's side lengths and moves it into place, so any number of boxes cost one operation.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+// Returns: the cube body
+function createUnitCube(context is Context, nextOperationId is function) returns Query
+{
+    const cubeId = nextOperationId("unitCube");
+    fCuboid(context, cubeId, {
+                "corner1" : vector(0, 0, 0) * meter,
+                "corner2" : vector(1, 1, 1) * meter
+            });
+    markAsHelper(context, qCreatedBy(cubeId, EntityType.BODY));
+    return qCreatedBy(cubeId, EntityType.BODY);
+}
+
+// Transform carrying the unit cube onto the box spanning `minCorner` to `maxCorner`, both measured in `frame`.
+// Inputs:
+//  - frame : coordinate system the corners are expressed in
+//  - minCorner, maxCorner : opposite corners of the box in `frame`, as length vectors
+// Returns: Transform
+function boxTransform(frame is CoordSystem, minCorner is Vector, maxCorner is Vector) returns Transform
+{
+    const sideLengths = maxCorner - minCorner;
+    const scaling = diagonalMatrix([sideLengths[0] / meter, sideLengths[1] / meter, sideLengths[2] / meter]);
+    return toWorld(frame) * transform(scaling, minCorner);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Cross slots
+// ---------------------------------------------------------------------------------------------------------------
+
+// Cuts half-depth cross slots between every pair of slab sets. Two parallel families slot along the cross product
+// of their normals; a set of individually oriented slabs slots against a parallel family along each slab's own
+// slot direction. In both cases the first-named set loses the half of each crossing on the positive side of the
+// slot direction and the other set loses the other half, so the two sides slide together from opposite
+// directions. Two non-parallel sets never occur together.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - sliceSets : placed and trimmed slice sets
+//  - unitCube : from createUnitCube
+//  - materialThickness : slab thickness
+function cutCrossSlotsBetweenSets(context is Context, nextOperationId is function, sliceSets is array, unitCube is Query, materialThickness is ValueWithUnits)
+{
+    for (var firstIndex = 0; firstIndex < size(sliceSets); firstIndex += 1)
+    {
+        for (var secondIndex = firstIndex + 1; secondIndex < size(sliceSets); secondIndex += 1)
+        {
+            const first = sliceSets[firstIndex];
+            const second = sliceSets[secondIndex];
+            if (first.isParallel && second.isParallel)
+            {
+                cutCrossSlotsBetweenPair(context, nextOperationId, first, second, unitCube, materialThickness);
+            }
+            else if (second.isParallel)
+            {
+                cutCrossSlotsBetweenSlabsAndFamily(context, nextOperationId, first, second, unitCube, materialThickness);
+            }
+            else if (first.isParallel)
+            {
+                cutCrossSlotsBetweenSlabsAndFamily(context, nextOperationId, second, first, unitCube, materialThickness);
+            }
+        }
+    }
+}
+
+// Slots a set of individually oriented slabs (ribs or curve slabs) against a parallel family of cross members.
+// Cells are computed one slab at a time, because slabs of such a set touch each other along their bisectors and a
+// cell body shared by two slabs could not be attributed to either. The slot direction is the slab's own: outward
+// along a rib, sideways across the path for a curve slab. The family loses the half of each crossing on the
+// positive side of that direction and the slab the other half, so a rib slides into the discs from outside and a
+// curve slab slides into the layers from one side. Family tools are cut in one boolean; each slab is cut only by
+// its own tools, so a neighbor it touches is left alone.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - slabSet : the non-parallel set, carrying `slotDirectionForSlab`
+//  - familySet : the parallel set
+//  - unitCube : from createUnitCube
+//  - materialThickness : slab thickness
+function cutCrossSlotsBetweenSlabsAndFamily(context is Context, nextOperationId is function, slabSet is map, familySet is map, unitCube is Query, materialThickness is ValueWithUnits)
+{
+    const familySlabs = qUnion(mapArray(familySet.slabs, function(slab)
+            {
+                return slab.query;
+            }));
+    if (isQueryEmpty(context, familySlabs))
+    {
+        return;
+    }
+    const margin = SLOT_TOOL_MARGIN_FACTOR * materialThickness;
+    var familyTransforms = [];
+    var familyNames = [];
+    var slabToolTransforms = [];
+    var slabToolNames = [];
+    var slabToolNamesBySlab = [];
+    var toolIndex = 0;
+    for (var slabIndex = 0; slabIndex < size(slabSet.slabs); slabIndex += 1)
+    {
+        const slab = slabSet.slabs[slabIndex];
+        const slotDirection = slabSet.slotDirectionForSlab(slab.plane);
+        var namesForSlab = [];
+        if (slotDirection != undefined && !isQueryEmpty(context, slab.query))
+        {
+            const cellsId = nextOperationId("copyCrossMembers");
+            opPattern(context, cellsId, {
+                        "entities" : familySlabs,
+                        "transforms" : [identityTransform()],
+                        "instanceNames" : ["cells"],
+                        "copyPropertiesAndAttributes" : false
                     });
-        }
-        catch
-        {
-            // Clean up and continue to next body
-            opDeleteBodies(context, bodyId + "cleanupFailed", {
-                        "entities" : qUnion([projectionTarget, extractedOutlineTools])
-                    });
-            bodyCounter += 1;
-            continue;
-        }
-
-        const projectionFaces = qCreatedBy(outlineId, EntityType.FACE);
-
-        // Check if any projection was created
-        if (isQueryEmpty(context, projectionFaces))
-        {
-            opDeleteBodies(context, bodyId + "cleanup1", {
-                        "entities" : qUnion([projectionTarget, extractedOutlineTools])
-                    });
-            bodyCounter += 1;
-            continue;
-        }
-
-        // Thicken the projected outlines
-        // Thicken only in thickness2 direction (away from the face normal) since the projection plane
-        // is not centered on the slices and face normals point outward
-        const thickenId = bodyId + "thicken";
-
-        try
-        {
-            opThicken(context, thickenId, {
-                        "entities" : projectionFaces,
-                        "thickness1" : 0 * meter,
-                        "thickness2" : materialThickness,
+            const cells = qCreatedBy(cellsId, EntityType.BODY);
+            markAsHelper(context, cells);
+            opBoolean(context, nextOperationId("intersectSlabWithCrossMembers"), {
+                        "tools" : slab.query,
+                        "targets" : cells,
+                        "operationType" : BooleanOperationType.SUBTRACT_COMPLEMENT,
                         "keepTools" : true
                     });
+            const familyFrame = coordSystem(WORLD_ORIGIN, familySet.normal, slotDirection);
+            const slabFrame = coordSystem(WORLD_ORIGIN, slab.plane.normal, slotDirection);
+            for (var cell in evaluateQuery(context, cells))
+            {
+                const familyCellBox = evBox3d(context, { "topology" : cell, "cSys" : familyFrame, "tight" : true });
+                const slabCellBox = evBox3d(context, { "topology" : cell, "cSys" : slabFrame, "tight" : true });
+                const midHeight = (familyCellBox.minCorner[2] + familyCellBox.maxCorner[2]) / 2;
+                familyTransforms = append(familyTransforms, boxTransform(familyFrame,
+                            vector(familyCellBox.minCorner[0] - margin, familyCellBox.minCorner[1], midHeight),
+                            vector(familyCellBox.maxCorner[0] + margin, familyCellBox.maxCorner[1], familyCellBox.maxCorner[2] + margin)));
+                slabToolTransforms = append(slabToolTransforms, boxTransform(slabFrame,
+                            vector(slabCellBox.minCorner[0] - margin, slabCellBox.minCorner[1], slabCellBox.minCorner[2] - margin),
+                            vector(slabCellBox.maxCorner[0] + margin, slabCellBox.maxCorner[1], midHeight)));
+                const toolName = "cell" ~ toolIndex;
+                familyNames = append(familyNames, toolName);
+                slabToolNames = append(slabToolNames, toolName);
+                namesForSlab = append(namesForSlab, toolName);
+                toolIndex += 1;
+            }
+            deleteBodiesIfAny(context, nextOperationId("deleteCells"), cells);
         }
-        catch
+        slabToolNamesBySlab = append(slabToolNamesBySlab, namesForSlab);
+    }
+    if (toolIndex == 0)
+    {
+        return;
+    }
+    cutSlotsWithBoxes(context, nextOperationId, unitCube, familyTransforms, familyNames, familySlabs);
+
+    const slabToolsId = nextOperationId("slabSlotTools");
+    opPattern(context, slabToolsId, {
+                "entities" : unitCube,
+                "transforms" : slabToolTransforms,
+                "instanceNames" : slabToolNames
+            });
+    for (var slabIndex = 0; slabIndex < size(slabSet.slabs); slabIndex += 1)
+    {
+        if (size(slabToolNamesBySlab[slabIndex]) > 0)
         {
-            // Clean up helper geometry and continue to next body
-            opDeleteBodies(context, bodyId + "cleanup1", {
-                        "entities" : qUnion([projectionTarget, extractedOutlineTools, qCreatedBy(outlineId, EntityType.BODY)])
-                    });
-            bodyCounter += 1;
-            continue;
-        }
-
-        const thickenedBodies = qCreatedBy(thickenId, EntityType.BODY);
-
-        // Subtract the thickened projection from the current body being normalized
-        // Target only the specific body being processed, not all slice bodies
-        try
-        {
-            opBoolean(context, bodyId + "subtract", {
-                        "tools" : thickenedBodies,
-                        "targets" : body,
-                        "operationType" : BooleanOperationType.SUBTRACTION,
-                        "keepTools" : false
+            opBoolean(context, nextOperationId("cutSlabSlots"), {
+                        "tools" : qPatternInstances(slabToolsId, slabToolNamesBySlab[slabIndex], EntityType.BODY),
+                        "targets" : slabSet.slabs[slabIndex].query,
+                        "operationType" : BooleanOperationType.SUBTRACTION
                     });
         }
-        catch
-        {
-            // Clean up the thickened bodies if boolean failed
-            opDeleteBodies(context, bodyId + "cleanupFailedBoolean", {
-                        "entities" : thickenedBodies
-                    });
-        }
-
-        // Clean up helper geometry
-        opDeleteBodies(context, bodyId + "cleanup2", {
-                    "entities" : qUnion([projectionTarget, extractedOutlineTools, qCreatedBy(outlineId, EntityType.BODY)])
-                });
-
-        bodyCounter += 1;
     }
 }
 
-// Convert normalized slice bodies to sheet metal by extracting surfaces from START cap faces,
-// then annotating and finalizing them following the canonical sheetMetalStart pattern.
-// This matches the pattern used in sheetMetalStart.fs: extract surfaces with a sub-ID,
-// then annotate and finalize using the base ID for proper sheet metal context management.
+// Slots one pair of parallel slab families. The crossing cells are copies of the lower slabs reduced to the
+// material they share with the upper slabs. Each cell yields one box per family, aligned with that family's own
+// frame so that its walls run through the family's thickness: generous along the family's normal, exact along the
+// family's in-plane direction across the cell, and spanning the cell from its mid-height to one end along the slot
+// direction. The in-plane extent of the cell is the width a straight through-slot needs for the other slab to
+// pass: one thickness for perpendicular families, `t (1 + cos angle) / sin angle` otherwise, where the other slab
+// crosses the slot diagonally and touches it at two corners. Margins past the cell ends keep tool faces off body
+// faces.
 // Inputs:
-//  - context : Execution context
-//  - id : Feature ID for sheet metal operations (base ID, not sub-ID)
-//  - trimmedSliceSets : Array of trimmed slice sets, each containing sliceIds arrays
-//  - definition : Feature definition containing sheet metal parameters (bendRadius, matThick, kFactor, minimalClearance)
-// Returns: none
-export function convertSlicesToSheetMetal(context is Context, id is Id, trimmedSliceSets is array, definition is map)
+//  - nextOperationId : the feature's id generator
+//  - upperSet, lowerSet : parallel slice sets; `upperSet` keeps the material on the negative side of the slot direction
+//  - unitCube : from createUnitCube
+//  - materialThickness : slab thickness
+function cutCrossSlotsBetweenPair(context is Context, nextOperationId is function, upperSet is map, lowerSet is map, unitCube is Query, materialThickness is ValueWithUnits)
 {
-    // Step 1: Collect all START cap faces from all slice bodies using attribute queries
-    var allBodiesArray = [] as array;
-    
-    for (var sliceSet in trimmedSliceSets)
-    {
-        const setBodies = qUnion(mapArray(sliceSet.sliceIds, function(sliceId)
-                {
-                    return qCreatedBy(sliceId + "extrudeSlice", EntityType.BODY);
-                }));
-        allBodiesArray = append(allBodiesArray, setBodies);
-    }
-    
-    const allBodies = qUnion(allBodiesArray);
-
-    // Query all START cap faces using the attribute across all bodies
-    const allStartCapFaces = qHasAttribute(qOwnedByBody(allBodies, EntityType.FACE), "laserItStartCap");
-
-    const startCapFacesCount = size(evaluateQuery(context, allStartCapFaces));
-
-    // Verify we have faces to convert
-    if (isQueryEmpty(context, allStartCapFaces))
+    const upperSlabs = qUnion(mapArray(upperSet.slabs, function(slab)
+            {
+                return slab.query;
+            }));
+    const lowerSlabs = qUnion(mapArray(lowerSet.slabs, function(slab)
+            {
+                return slab.query;
+            }));
+    if (isQueryEmpty(context, upperSlabs) || isQueryEmpty(context, lowerSlabs))
     {
         return;
     }
 
-    // Step 2: Extract surfaces from the START cap faces
-    // Use a sub-ID for the operation (following sheetMetalStart pattern from convertFaces function)
-    const extractSurfaceId = id + "extractSurface";
+    const slotDirection = normalize(cross(upperSet.normal, lowerSet.normal));
+    // Each tool frame has X along its own family's normal and Z along the slot direction, so Y runs across the
+    // family's slab in its plane.
+    const upperToolFrame = coordSystem(WORLD_ORIGIN, upperSet.normal, slotDirection);
+    const lowerToolFrame = coordSystem(WORLD_ORIGIN, lowerSet.normal, slotDirection);
+
+    const cellsId = nextOperationId("copyLowerSlabs");
+    opPattern(context, cellsId, {
+                "entities" : lowerSlabs,
+                "transforms" : [identityTransform()],
+                "instanceNames" : ["cells"],
+                "copyPropertiesAndAttributes" : false
+            });
+    const cells = qCreatedBy(cellsId, EntityType.BODY);
+    markAsHelper(context, cells);
+    opBoolean(context, nextOperationId("intersectSlabFamilies"), {
+                "tools" : upperSlabs,
+                "targets" : cells,
+                "operationType" : BooleanOperationType.SUBTRACT_COMPLEMENT,
+                "keepTools" : true
+            });
+
+    const margin = SLOT_TOOL_MARGIN_FACTOR * materialThickness;
+    var upperTransforms = [];
+    var lowerTransforms = [];
+    var instanceNames = [];
+    var cellIndex = 0;
+    for (var cell in evaluateQuery(context, cells))
+    {
+        const upperCellBox = evBox3d(context, { "topology" : cell, "cSys" : upperToolFrame, "tight" : true });
+        const lowerCellBox = evBox3d(context, { "topology" : cell, "cSys" : lowerToolFrame, "tight" : true });
+        const midHeight = (upperCellBox.minCorner[2] + upperCellBox.maxCorner[2]) / 2;
+        upperTransforms = append(upperTransforms, boxTransform(upperToolFrame,
+                    vector(upperCellBox.minCorner[0] - margin, upperCellBox.minCorner[1], midHeight),
+                    vector(upperCellBox.maxCorner[0] + margin, upperCellBox.maxCorner[1], upperCellBox.maxCorner[2] + margin)));
+        lowerTransforms = append(lowerTransforms, boxTransform(lowerToolFrame,
+                    vector(lowerCellBox.minCorner[0] - margin, lowerCellBox.minCorner[1], lowerCellBox.minCorner[2] - margin),
+                    vector(lowerCellBox.maxCorner[0] + margin, lowerCellBox.maxCorner[1], midHeight)));
+        instanceNames = append(instanceNames, "cell" ~ cellIndex);
+        cellIndex += 1;
+    }
+
+    if (cellIndex > 0)
+    {
+        cutSlotsWithBoxes(context, nextOperationId, unitCube, upperTransforms, instanceNames, upperSlabs);
+        cutSlotsWithBoxes(context, nextOperationId, unitCube, lowerTransforms, instanceNames, lowerSlabs);
+    }
+    deleteBodiesIfAny(context, nextOperationId("deleteCells"), cells);
+}
+
+// Patterns the unit cube onto every tool box in one operation and subtracts the boxes from the slabs in another.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - unitCube : from createUnitCube
+//  - transforms : one boxTransform per tool
+//  - instanceNames : distinct names, one per transform
+//  - slabs : the bodies to cut
+function cutSlotsWithBoxes(context is Context, nextOperationId is function, unitCube is Query, transforms is array, instanceNames is array, slabs is Query)
+{
+    const toolsId = nextOperationId("slotTools");
+    opPattern(context, toolsId, {
+                "entities" : unitCube,
+                "transforms" : transforms,
+                "instanceNames" : instanceNames
+            });
+    opBoolean(context, nextOperationId("cutSlots"), {
+                "tools" : qCreatedBy(toolsId, EntityType.BODY),
+                "targets" : slabs,
+                "operationType" : BooleanOperationType.SUBTRACTION
+            });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Normalization
+// ---------------------------------------------------------------------------------------------------------------
+
+// Reduces every slab to the material spanning the full thickness, so that each part can be cut flat from sheet
+// stock. The full-thickness core of a slab is the set of cap-plane points whose whole column through the thickness
+// lies inside the slab. EXACT computes it from the outline of the slab's complement inside an enclosing box; FAST
+// approximates it as the intersection of the two cap regions, which agrees unless the boundary turns back on
+// itself within one thickness. A slab whose complement outline throws is normalized by FAST instead, and the
+// number of such slabs is reported.
+// Inputs:
+//  - id : feature id, for the report
+//  - nextOperationId : the feature's id generator
+//  - sliceSets : placed and trimmed slice sets
+//  - unitCube : from createUnitCube (EXACT only)
+//  - materialThickness : slab thickness
+//  - method : NormalizationMethod
+function normalizeSlabs(context is Context, id is Id, nextOperationId is function, sliceSets is array, unitCube is Query, materialThickness is ValueWithUnits, method is NormalizationMethod)
+{
+    var fallbackCount = 0;
+    for (var sliceSet in sliceSets)
+    {
+        for (var group in slabGroups(context, sliceSet, materialThickness))
+        {
+            if (method == NormalizationMethod.EXACT)
+            {
+                fallbackCount += normalizeGroupByComplementOutline(context, nextOperationId, group, unitCube, materialThickness);
+            }
+            else
+            {
+                normalizeGroupByCapIntersection(context, nextOperationId, group.slabs, group.normal, materialThickness);
+            }
+        }
+    }
+    deleteSlabPiecesWithoutBothCaps(context, nextOperationId, sliceSets);
+    if (fallbackCount > 0)
+    {
+        reportFeatureInfo(context, id, fallbackCount ~ " slab(s) used the fast normalization because their complement outline could not be created.");
+    }
+}
+
+// Groups the slabs of a set for batched normalization. Parallel slabs whose spacing keeps each slab's tools clear
+// of its neighbors form one group sharing the set normal; otherwise every slab that still has material is its own
+// group with its own plane normal.
+// Inputs:
+//  - sliceSet : a placed slice set
+//  - materialThickness : slab thickness
+// Returns: array of { slabs : Query, normal : Vector, members : array of { query, plane } }
+function slabGroups(context is Context, sliceSet is map, materialThickness is ValueWithUnits) returns array
+{
+    var liveSlabs = [];
+    for (var slab in sliceSet.slabs)
+    {
+        if (!isQueryEmpty(context, slab.query))
+        {
+            liveSlabs = append(liveSlabs, slab);
+        }
+    }
+    if (size(liveSlabs) == 0)
+    {
+        return [];
+    }
+    if (sliceSet.isParallel && sliceSet.spacing > NORMALIZATION_BATCH_SPACING_FACTOR * materialThickness)
+    {
+        const batchedSlabs = qUnion(mapArray(liveSlabs, function(slab)
+                {
+                    return slab.query;
+                }));
+        return [{ "slabs" : batchedSlabs, "normal" : sliceSet.normal, "members" : liveSlabs }];
+    }
+    var groups = [];
+    for (var slab in liveSlabs)
+    {
+        groups = append(groups, { "slabs" : slab.query, "normal" : slab.plane.normal, "members" : [slab] });
+    }
+    return groups;
+}
+
+// Fast normalization of one group: keeps only the slab material inside prisms extruded from the start caps, then
+// only the material inside prisms extruded from the end caps. The result is the intersection of the two cap
+// regions through the full thickness.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - slabs : the group's slab bodies
+//  - normal : the group's slab normal; start caps lie on its negative side
+//  - materialThickness : slab thickness
+function normalizeGroupByCapIntersection(context is Context, nextOperationId is function, slabs is Query, normal is Vector, materialThickness is ValueWithUnits)
+{
+    const slabFaces = qOwnedByBody(slabs, EntityType.FACE);
+    keepCapColumns(context, nextOperationId, slabs, qHasAttribute(slabFaces, START_CAP_ATTRIBUTE), normal, materialThickness);
+    keepCapColumns(context, nextOperationId, slabs, qHasAttribute(slabFaces, END_CAP_ATTRIBUTE), -normal, materialThickness);
+}
+
+// Extrudes the given cap faces into prisms reaching from half a thickness behind the cap to half a thickness past
+// the opposite cap, then keeps only the slab material inside those prisms.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - slabs : the bodies to reduce
+//  - capFaces : cap faces of those bodies, all on one side
+//  - inwardDirection : unit vector from the caps into the slabs
+//  - materialThickness : slab thickness
+function keepCapColumns(context is Context, nextOperationId is function, slabs is Query, capFaces is Query, inwardDirection is Vector, materialThickness is ValueWithUnits)
+{
+    if (isQueryEmpty(context, capFaces))
+    {
+        return;
+    }
+    const prismsId = nextOperationId("capPrisms");
+    opExtrude(context, prismsId, {
+                "entities" : capFaces,
+                "direction" : inwardDirection,
+                "endBound" : BoundingType.BLIND,
+                "endDepth" : NORMALIZATION_TOOL_REACH_FACTOR * materialThickness,
+                "startBound" : BoundingType.BLIND,
+                "startDepth" : (NORMALIZATION_TOOL_REACH_FACTOR - 1) * materialThickness
+            });
+    markAsHelper(context, qCreatedBy(prismsId, EntityType.BODY));
+    opBoolean(context, nextOperationId("keepCapColumns"), {
+                "tools" : qCreatedBy(prismsId, EntityType.BODY),
+                "targets" : slabs,
+                "operationType" : BooleanOperationType.SUBTRACT_COMPLEMENT
+            });
+}
+
+// Exact normalization of one group. Each slab is enclosed in a box whose large faces coincide with the cap planes
+// and whose footprint exceeds the slab's by one thickness on every side. Subtracting the slab leaves the
+// complement, a solid whose projection along the normal is exactly the footprint minus the full-thickness core.
+// The outline of the complement on the slab's mid-plane is thickened through the slab and subtracted, leaving the
+// core. Boxes are patterned in one operation and, within a batched group, complemented in one boolean.
+// Inputs:
+//  - nextOperationId : the feature's id generator
+//  - group : from slabGroups
+//  - unitCube : from createUnitCube
+//  - materialThickness : slab thickness
+// Returns: the number of slabs that fell back to the cap intersection because their outline could not be created
+function normalizeGroupByComplementOutline(context is Context, nextOperationId is function, group is map, unitCube is Query, materialThickness is ValueWithUnits) returns number
+{
+    const margin = COMPLEMENT_FOOTPRINT_MARGIN_FACTOR * materialThickness;
+    var boxTransforms = [];
+    var instanceNames = [];
+    for (var memberIndex = 0; memberIndex < size(group.members); memberIndex += 1)
+    {
+        const slab = group.members[memberIndex];
+        const slabFrame = coordSystem(slab.plane);
+        const slabBox = evBox3d(context, { "topology" : slab.query, "cSys" : slabFrame, "tight" : true });
+        boxTransforms = append(boxTransforms, boxTransform(slabFrame,
+                    vector(slabBox.minCorner[0] - margin, slabBox.minCorner[1] - margin, slabBox.minCorner[2]),
+                    vector(slabBox.maxCorner[0] + margin, slabBox.maxCorner[1] + margin, slabBox.maxCorner[2])));
+        instanceNames = append(instanceNames, "complement" ~ memberIndex);
+    }
+    const boxesId = nextOperationId("complementBoxes");
+    opPattern(context, boxesId, {
+                "entities" : unitCube,
+                "transforms" : boxTransforms,
+                "instanceNames" : instanceNames
+            });
+
+    // Complements are tracked from their box faces so that pieces split off by the subtraction stay addressable.
+    var complements = [];
+    for (var memberIndex = 0; memberIndex < size(group.members); memberIndex += 1)
+    {
+        const boxFaces = qOwnedByBody(qPatternInstances(boxesId, instanceNames[memberIndex], EntityType.BODY), EntityType.FACE);
+        complements = append(complements, qOwnerBody(qUnion([boxFaces, startTracking(context, boxFaces)])));
+    }
+    opBoolean(context, nextOperationId("complementSlabs"), {
+                "tools" : group.slabs,
+                "targets" : qCreatedBy(boxesId, EntityType.BODY),
+                "operationType" : BooleanOperationType.SUBTRACTION,
+                "keepTools" : true
+            });
+
+    var outlineFaces = [];
+    var helperBodies = [qCreatedBy(boxesId, EntityType.BODY)];
+    var fallbackCount = 0;
+    for (var memberIndex = 0; memberIndex < size(group.members); memberIndex += 1)
+    {
+        const slab = group.members[memberIndex];
+        helperBodies = append(helperBodies, complements[memberIndex]);
+        // The outline lands on a construction plane through the slab's mid-plane, a face no slab edge lies on.
+        const targetPlaneId = nextOperationId("outlinePlane");
+        opPlane(context, targetPlaneId, { "plane" : slab.plane });
+        markAsHelper(context, qCreatedBy(targetPlaneId, EntityType.BODY));
+        helperBodies = append(helperBodies, qCreatedBy(targetPlaneId, EntityType.BODY));
+        const outlineId = nextOperationId("complementOutline");
+        var outlineCreated = false;
+        try
+        {
+            opCreateOutline(context, outlineId, {
+                        "tools" : complements[memberIndex],
+                        "target" : qCreatedBy(targetPlaneId, EntityType.FACE)
+                    });
+            outlineCreated = true;
+        }
+        if (!outlineCreated)
+        {
+            normalizeGroupByCapIntersection(context, nextOperationId, slab.query, slab.plane.normal, materialThickness);
+            fallbackCount += 1;
+            continue;
+        }
+        markAsHelper(context, qCreatedBy(outlineId, EntityType.BODY));
+        helperBodies = append(helperBodies, qCreatedBy(outlineId, EntityType.BODY));
+        const faces = qCreatedBy(outlineId, EntityType.FACE);
+        if (!isQueryEmpty(context, faces))
+        {
+            outlineFaces = append(outlineFaces, faces);
+        }
+    }
+
+    if (size(outlineFaces) > 0)
+    {
+        const thickenId = nextOperationId("thickenOutlines");
+        opThicken(context, thickenId, {
+                    "entities" : qUnion(outlineFaces),
+                    "thickness1" : NORMALIZATION_TOOL_REACH_FACTOR * materialThickness,
+                    "thickness2" : NORMALIZATION_TOOL_REACH_FACTOR * materialThickness,
+                    "keepTools" : false
+                });
+        markAsHelper(context, qCreatedBy(thickenId, EntityType.BODY));
+        opBoolean(context, nextOperationId("removePartialThickness"), {
+                    "tools" : qCreatedBy(thickenId, EntityType.BODY),
+                    "targets" : group.slabs,
+                    "operationType" : BooleanOperationType.SUBTRACTION
+                });
+    }
+
+    deleteBodiesIfAny(context, nextOperationId("deleteComplements"), qUnion(helperBodies));
+    return fallbackCount;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sheet metal conversion
+// ---------------------------------------------------------------------------------------------------------------
+
+// Converts the slab bodies to sheet metal parts following the sheetMetalStart pattern: extract the start cap faces
+// as surfaces under a sub-id, delete the solids, then annotate and finalize with the base id so that the sheet
+// metal system tracks the surfaces by the feature. See docs/featurescript-guides/SHEET_METAL_GOTCHAS.md.
+// Inputs:
+//  - id : the feature id (base id for the annotation and update queries)
+//  - nextOperationId : the feature's id generator
+//  - slabQueries : the union of every slab query
+//  - definition : the feature definition (bendRadius, matThick, kFactor, minimalClearance)
+function convertSlabsToSheetMetal(context is Context, id is Id, nextOperationId is function, slabQueries is Query, definition is map)
+{
+    // Pinned to the solids that exist now, so the extracted surfaces cannot join the query they are cut from.
+    const slabBodies = qUnion(evaluateQuery(context, slabQueries));
+    const startCapFaces = qHasAttribute(qOwnedByBody(slabBodies, EntityType.FACE), START_CAP_ATTRIBUTE);
+    if (isQueryEmpty(context, startCapFaces))
+    {
+        return;
+    }
+
     try
     {
-        opExtractSurface(context, extractSurfaceId, {
-                    "faces" : allStartCapFaces,
+        opExtractSurface(context, nextOperationId("extractSurface"), {
+                    "faces" : startCapFaces,
                     "offset" : 0 * meter,
                     "useFacesAroundToTrimOffset" : false
                 });
@@ -847,22 +1343,9 @@ export function convertSlicesToSheetMetal(context is Context, id is Id, trimmedS
         throw regenError(ErrorStringEnum.SHEET_METAL_CANNOT_THICKEN);
     }
 
-    // Step 3: Delete original solid bodies BEFORE annotation
-    // This ensures qCreatedBy(id, EntityType.BODY) only finds the extracted surfaces
-    try
-    {
-        opDeleteBodies(context, id + "deleteBodies", {
-                    "entities" : allBodies
-                });
-    }
-    catch
-    {
-        // Non-critical if deletion fails
-    }
+    // With the solids gone, the feature's created bodies are exactly the extracted surfaces.
+    deleteBodiesIfAny(context, nextOperationId("deleteSlabSolids"), slabBodies);
 
-    // Step 4: Annotate the extracted surface bodies with sheet metal attributes
-    // CRITICAL: Use base id for queries, not extractSurfaceId (per docs/featurescript-guides/SHEET_METAL_GOTCHAS.md)
-    // After deleting original bodies, qCreatedBy(id, ...) only finds the extracted surfaces
     try
     {
         annotateSmSurfaceBodies(context, id, {
@@ -885,7 +1368,6 @@ export function convertSlicesToSheetMetal(context is Context, id is Id, trimmedS
                     "defaultBendReliefDepthScale" : 2.0,
                     "defaultBendReliefScale" : 1.0625
                 }, 0);
-        // Check for errors after annotation (pattern from annotateConvertedFaces)
         if (getFeatureError(context, id) != undefined)
         {
             return;
@@ -901,9 +1383,6 @@ export function convertSlicesToSheetMetal(context is Context, id is Id, trimmedS
         throw regenError(ErrorStringEnum.SHEET_METAL_REBUILD_ERROR);
     }
 
-    // Step 5: Finalize sheet metal geometry with updateSheetMetalGeometry
-    // CRITICAL: Use base id for queries, not extractSurfaceId (per docs/featurescript-guides/SHEET_METAL_GOTCHAS.md)
-    // This matches the pattern from annotateConvertedFaces in sheetMetalStart.fs
     try
     {
         updateSheetMetalGeometry(context, id, {
@@ -917,8 +1396,7 @@ export function convertSlicesToSheetMetal(context is Context, id is Id, trimmedS
         {
             throw regenError(ErrorStringEnum.SHEET_METAL_REBUILD_ERROR);
         }
-        else if (messageAsEnum == ErrorStringEnum.BAD_GEOMETRY ||
-            messageAsEnum == ErrorStringEnum.THICKEN_FAILED)
+        else if (messageAsEnum == ErrorStringEnum.BAD_GEOMETRY || messageAsEnum == ErrorStringEnum.THICKEN_FAILED)
         {
             throw regenError(ErrorStringEnum.SHEET_METAL_CANNOT_THICKEN);
         }

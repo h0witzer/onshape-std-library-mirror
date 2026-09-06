@@ -198,6 +198,10 @@ const smBodyPostUnion = qOwnerBody(persistentUnionDefinitionEntities);
 
 **Pattern**: This is the `unionEntityPersistantQuery` pattern from `sheetMetalTab.fs`. Always use it when the SM definition body will be mutated by boolean operations.
 
+**Diagnostic signature**: a dead body anchor downstream of the union shows up as `assignSMAttributesToNewOrSplitEntities` returning `modifiedEntities` that evaluates to **0** entities while `deletedAttributes` holds **every** initial association attribute — the diff ran against an empty body, so nothing looks new and everything looks deleted. `updateSheetMetalGeometry` then throws a location-less "Execution error". Print both sizes before the update when debugging; `qOwnerBody(<face-level tracking>)` is the live body to pass instead. Note that even `qUnion([bodyQ, startTracking(context, bodyQ)])` dies here — the robust pair must be anchored to faces, not the body.
+
+**Related**: to weld NEW wall surfaces into a master body, use `mergeSheetMetal` (`sheetMetalUtils.fs`, exported — the call behind Flange) rather than a raw `opBoolean`: it runs the union with `allowSheets: true, makeSolid: false`, verifies no body was gained or face split, creates bend attributes on tracked edges after the boolean, and stamps joint attributes on bare new interior edges. Confirmed working from custom code (JigJog probes, FS 3070) for welding a planar patch onto both planar and cylindrical walls with an edge BEND at the shared edge.
+
 ---
 
 ### 6. Operation History Non-Contiguous Parent ID Violation with opThicken
