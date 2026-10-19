@@ -9,7 +9,7 @@ import(path : "onshape/std/splineUtils.fs", version : "3044.0");     // evaluate
 // is simpler to paste splineRefinementUtils.fs into the same Feature Studio ABOVE this file
 // and delete the import line entirely.
 // import(path : "SPLINE_REFINEMENT_UTILS_DOCUMENT_ID", version : "SPLINE_REFINEMENT_UTILS_VERSION_ID");//splineRefinementUtils.fs
-import(path : "9a2b77793cdc37bace6d915a", version : "7e8a1bdb8f400bfbcc839a00");//splineRefinementUtils.fs
+import(path : "9a2b77793cdc37bace6d915a", version : "ebcf4b64455a175610228d39");//splineRefinementUtils.fs
 
 
 /*
@@ -83,6 +83,47 @@ import(path : "9a2b77793cdc37bace6d915a", version : "7e8a1bdb8f400bfbcc839a00");
     refineSurfaceToSpanDensity, decomposeSurfaceIntoBezierPatches, extractSubSurface, and
     prepareSurfaceForDeformation are still stubbed in the module (not needed by
     tweenSurfaces.fs) and have no vectors here.
+
+    DEVELOPMENT layer (added for the flattening feature, docs/specs/ADVANCED_FLATTEN_SPEC.md;
+    NOT yet run in Onshape as of this addition). See the section comment above the fixtures at
+    the bottom of this file for the two closed-form surfaces these vectors are built on.
+      GREVILLE - grevilleAbscissae: the clamped cubic Bezier's 0, 1/3, 2/3, 1; the degree-1
+               interpolating case; the degree-multiplicity knot that carries an abscissa exactly
+               onto itself; and strict increase on every fixture here, which is what the
+               prescribed interpolation operator's nonsingularity rests on.
+      FORMS  - evaluateBSplineSurfaceFundamentalForms against the analytic paraboloid's closed
+               form, including the REFACTOR GUARD that evaluateBSplineSurfaceCurvature is still
+               assembled from exactly these numbers, plus zero Gaussian curvature on the
+               cylinder (developability IS the K = 0 case).
+      GEODESIC - evaluateIsocurveGeodesicCurvature: both cylinder families vanish (the reason a
+               cylinder unrolls); the cylinder cross-section's curvature is all NORMAL at 1/r;
+               the cone's parallel circle reads exactly 1/L at slant distance L, with the sign
+               convention checked as its own separate assertion so a handedness disagreement
+               cannot obscure the magnitudes.
+      PRESCRIBED-INTERPOLATE - interpolateBSplineSurfaceThroughGridAtParameters reproduces a
+               fixture exactly from its own Greville samples over its own knots, and rejects a
+               grid whose size does not match the knot vectors.
+      DEVELOP - developSurfaceIsocurveGrid: the half cylinder becomes a rectangle of width
+               pi * r; the cone's developed rulings all meet at ONE apex with every grid point at
+               its own slant distance from it (the strongest single check here), and refining the
+               integration tightens that agreement; a skewed planar patch keeps all its pairwise
+               distances; the mirrored flag is exactly a reflection.
+      DISTORTION - metricDistortionBetweenSurfaces: identity and uniform-scale calibration, then
+               the full develop-and-refit pipeline measured on a plane (distortion-free), on the
+               cylinder (residue is the NON-RATIONAL FIT'S, not the development's, and shrinks
+               when the fit space is refined), and on a doubly curved patch, which must report
+               real distortion rather than a clean flatten.
+      INVERT - invertBSplineSurfacePoint / ...WithGridSeed: evaluate-then-invert round trips across
+               non-rational, exact rational and degree-1 fixtures, checked THROUGH THE POINT rather
+               than by comparing parameters (two parameters can name one point); an off-surface
+               probe landing on the cylinder's analytic foot of the perpendicular, which a
+               coincidence-only convergence test would fail; recovery without a caller seed; and an
+               in-domain result for a target nowhere near the surface.
+      REGISTER - rigidRegistration2d: exact recovery of a known 37-degree rotation and translation;
+               applyRigidRegistration2d agreeing with the fit it came from; a MIRRORED target set
+               fitting badly while reflectedFitResidual reads clean (the upstream-handedness
+               signature); a known perturbation surfacing in the residuals rather than being
+               absorbed; and the two degenerate inputs that determine no rotation.
 */
 
 annotation { "Feature Type Name" : "Spline Refinement Tester", "UIHint" : "NO_PREVIEW_PROVIDED" }
@@ -147,6 +188,15 @@ export const splineRefinementTester = defineFeature(function(context is Context,
         runReverseCanonicalVector(passCount, failures, definition.printPassingChecks);
         runReverseCanonicalSurfaceVector(passCount, failures, definition.printPassingChecks);
         runKernelWeightsProbeVector(passCount, failures, definition.printPassingChecks);
+
+        runGrevilleAbscissaeVector(passCount, failures, definition.printPassingChecks);
+        runFundamentalFormsVector(passCount, failures, definition.printPassingChecks);
+        runGeodesicCurvatureVector(passCount, failures, definition.printPassingChecks);
+        runPrescribedInterpolationVector(passCount, failures, definition.printPassingChecks);
+        runDevelopmentVector(passCount, failures, definition.printPassingChecks);
+        runMetricDistortionVector(passCount, failures, definition.printPassingChecks);
+        runPointInversionVector(passCount, failures, definition.printPassingChecks);
+        runRigidRegistrationVector(passCount, failures, definition.printPassingChecks);
 
         const summary = passCount[] ~ " checks passed, " ~ size(failures[]) ~ " failed.";
         println("[splineRefinementTester] " ~ summary);
@@ -3373,6 +3423,38 @@ function runConcatenationVector(passCount is box, failures is box, printPassing 
     recordCheck(passCount, failures, knotVectorsMatch(healed.knots, originalKnots),
         "CONCAT: healing recovers the original knot vector, not merely the original shape", printPassing);
 
+    // ---- Rational: an arc joint is NOT free to remove, and the reported price must say so ----
+    //
+    // A semicircle of radius 50 mm stored as two quarter arcs: degree 2, the joint at multiplicity 2,
+    // quarter-arc weights. Removing one instance of the joint leaves the surviving control point where
+    // it was and changes only its weight, so a measure that compares positions alone calls the removal
+    // free. The curve is then no longer a circle, and the deviation must bound how far it left it -
+    // which the distance from the circle, measured independently here, can only underestimate.
+    const arcRadius = 0.05 * meter;
+    const halfRootTwo = sqrt(2) / 2;
+    const semicircle = {
+            "degree" : 2,
+            "isPeriodic" : false,
+            "isRational" : true,
+            "controlPoints" : [arcRadius * vector(1, 0, 0), arcRadius * vector(1, 1, 0), arcRadius * vector(0, 1, 0),
+                    arcRadius * vector(-1, 1, 0), arcRadius * vector(-1, 0, 0)],
+            "weights" : [1, halfRootTwo, 1, halfRootTwo, 1],
+            "knots" : knotArray([0, 0, 0, 0.5, 0.5, 1, 1, 1])
+        };
+    const unjointed = removeSplineKnot(semicircle, 0.5, 1);
+    var worstRadialError = 0 * meter;
+    for (var sampleIndex = 0; sampleIndex <= 40; sampleIndex += 1)
+    {
+        const point = evaluateBSplineCurveDerivatives(unjointed, sampleIndex / 40, 0)[0];
+        worstRadialError = max(worstRadialError, abs(norm(point) - arcRadius));
+    }
+    recordCheck(passCount, failures, worstRadialError > 1e-4 * meter,
+        "RATIONAL-REMOVAL: removing a quarter-arc joint really does move the curve off the circle (by " ~
+        toString(worstRadialError) ~ ")", printPassing);
+    recordCheck(passCount, failures, unjointed.deviation >= worstRadialError,
+        "RATIONAL-REMOVAL: and the reported deviation bounds that move (" ~ toString(unjointed.deviation) ~
+        " >= " ~ toString(worstRadialError) ~ ")", printPassing);
+
     // ---- Surfaces: split with extractSubSurface, chain, heal ----
     const fixture = normalizeSurfaceDefinition(makeClampedSurfaceFixture());
     const uSamples = [0, 0.25, 0.4, 0.7, 1];
@@ -3621,9 +3703,12 @@ function runSimplifySurfaceVector(passCount is box, failures is box, printPassin
     //
     // The forward recurrence answers x = +0.2 for the surviving control point and the backward one
     // answers x = -0.2. Either alone puts a symmetric surface's control point off the symmetry plane
-    // by 0.2 m; their midpoint is x = 0, which is where the geometry says it belongs. The reported
-    // deviation halves with it — 0.4 m to 0.2 m — because that number is the displacement actually
-    // incurred, and centring genuinely halves it rather than relocating it.
+    // by 0.2 m; their midpoint is x = 0, which is where the geometry says it belongs.
+    //
+    // The reported deviation is a bound on how far the SURFACE moved, measured by inserting the knot
+    // back: on the original knot vector the two control points either side of the removed knot become
+    // the average of their outer neighbour and the centred point, so each moves by half of 0.2 m, in
+    // opposite directions. 0.1 m is therefore both the largest control point move and the bound.
     const symmetricInput = normalizeSurfaceDefinition(makeMirrorSymmetricSurfaceFixture());
     const symmetricReduced = simplifySurfaceToControlPointCounts(symmetricInput, 5, 0);
     var symmetricNet = size(symmetricReduced.controlPoints) == 5;
@@ -3644,9 +3729,10 @@ function runSimplifySurfaceVector(passCount is box, failures is box, printPassin
         "SIMPLIFY: an even-window removal on a mirror-symmetric net returns a mirror-symmetric net", printPassing);
     recordCheck(passCount, failures, knotVectorIsPalindromic(symmetricReduced.uKnots),
         "SIMPLIFY: and a palindromic knot vector", printPassing);
-    recordCheck(passCount, failures, abs(symmetricReduced.deviation - 0.2 * meter) < 1e-9 * meter,
-        "SIMPLIFY: the centred removal reports HALF the gap between the two recurrences, because that " ~
-        "is what it actually cost (got " ~ toString(symmetricReduced.deviation) ~ ", expected 0.2 m)", printPassing);
+    recordCheck(passCount, failures, abs(symmetricReduced.deviation - 0.1 * meter) < 1e-9 * meter,
+        "SIMPLIFY: the centred removal reports how far the net moved on its own knot vector, a quarter of " ~
+        "the gap between the two recurrences (got " ~ toString(symmetricReduced.deviation) ~ ", expected 0.1 m)",
+        printPassing);
 }
 
 // ============================================================================================
@@ -4711,5 +4797,977 @@ function runPeriodicOperatorVector(passCount is box, failures is box, printPassi
     catch (error)
     {
         recordCheck(passCount, failures, false, "PERIODIC-OPERATOR: threw an error: " ~ error, printPassing);
+    }
+}
+
+// ============================================================================================
+// DEVELOPMENT — the flattening layer (module section "Layer 3 — DEVELOPMENT").
+//
+// The fixtures here are the two surfaces whose development is known in closed form, which is what
+// makes these vectors assertions rather than regression snapshots:
+//
+//   HALF CYLINDER — develops to a RECTANGLE. Both isocurve families have zero geodesic curvature
+//     (the circular cross-section is a geodesic of the cylinder, which is the whole reason a
+//     cylinder unrolls at all), so the base curve is straight, every ruling is straight, and they
+//     meet at the right angle the metric reports. The width is exactly half the circumference.
+//
+//   CONE — develops to a SECTOR. Its parallel circle at slant distance L from the apex has
+//     geodesic curvature exactly 1/L. Derivation, since the vector asserts the number: with the
+//     slant/angle parameterization X(s, phi), the parallel has c' x c'' along the axis with
+//     magnitude R^2, and the unit normal carries sin(beta) along that axis, so
+//     k_g = R^2 sin(beta) / R^3 = sin(beta) / R = 1/L. Every developed ruling is therefore straight
+//     and they all point at ONE common apex, each grid point sitting at its own slant distance from
+//     it. That apex agreement is the strongest single check in this file: it is broken by an error
+//     in the geodesic curvature, in the metric angle, in the integrator, or in the ordering of the
+//     transverse walks, and it cannot be passed by accident.
+//
+// Both fixtures are EXACT rational geometry — the half-circle cubic with weights (1, 1/3, 1/3, 1)
+// — so any disagreement is the module's, never the fixture's.
+// ============================================================================================
+
+/** Weights and knots of the exact rational cubic HALF circle: one Bezier segment through (r, 0),
+    (0, r) and (-r, 0). Checked by hand at the midpoint — the basis (1/8, 3/8, 3/8, 1/8) against
+    these weights gives 1/8 at every control point, so the point is the polygon's plain average
+    (0, r/2) over a weight sum of 1/2, i.e. exactly (0, r). */
+const HALF_CIRCLE_WEIGHTS = [1, 1 / 3, 1 / 3, 1];
+const HALF_CIRCLE_KNOTS = [0, 0, 0, 0, 1, 1, 1, 1];
+
+const HALF_CYLINDER_RADIUS = 0.03; // metres, as a plain number so expectations can be written in one unit
+const HALF_CYLINDER_HEIGHT = 0.05;
+
+/** Cone half-angle as a 3-4-5 triangle, so the slant distances and radii below are exact in binary
+    and the expected geodesic curvatures are round numbers: 1/0.05 = 20 and 1/0.10 = 10 per metre. */
+const CONE_SINE = 0.6;
+const CONE_COSINE = 0.8;
+const CONE_NEAR_SLANT = 0.05;
+const CONE_FAR_SLANT = 0.10;
+
+/** Control point `polygonIndex` of the half-circle polygon at `radius`, lifted to `height`:
+    (r, 0), (r, 2r), (-r, 2r), (-r, 0). */
+function halfCirclePolygonPoint(polygonIndex is number, radius is number, height is number) returns Vector
+{
+    const planarX = (polygonIndex == 0 || polygonIndex == 1) ? radius : -radius;
+    const planarY = (polygonIndex == 1 || polygonIndex == 2) ? 2 * radius : 0;
+    return vector(planarX, planarY, height) * meter;
+}
+
+/** Exact half cylinder: rational cubic half-circle in U, straight ruling in V. Clamped in both
+    directions, so it has the shape of a trimmed face's approximation rather than a closed one. */
+function makeHalfCylinderPatchFixture() returns map
+{
+    var controlPoints = makeArray(4, 0);
+    var weights = makeArray(4, 0);
+    for (var uIndex = 0; uIndex < 4; uIndex += 1)
+    {
+        controlPoints[uIndex] = [
+                halfCirclePolygonPoint(uIndex, HALF_CYLINDER_RADIUS, 0),
+                halfCirclePolygonPoint(uIndex, HALF_CYLINDER_RADIUS, HALF_CYLINDER_HEIGHT)
+            ];
+        weights[uIndex] = [HALF_CIRCLE_WEIGHTS[uIndex], HALF_CIRCLE_WEIGHTS[uIndex]];
+    }
+    return {
+            "uDegree" : 3,
+            "vDegree" : 1,
+            "isRational" : true,
+            "isUPeriodic" : false,
+            "isVPeriodic" : false,
+            "controlPoints" : controlPoints,
+            "weights" : weights,
+            "uKnots" : HALF_CIRCLE_KNOTS,
+            "vKnots" : [0, 0, 1, 1]
+        };
+}
+
+/**
+ * Exact half cone, apex at the origin, axis +Z: rational cubic half-circle in U, straight ruling in
+ * V running from slant distance CONE_NEAR_SLANT to CONE_FAR_SLANT.
+ *
+ * That this is a genuine cone and not merely a ruled surface between two circles is a weights
+ * argument: the weights are constant along V, so the rational denominator cancels there and every V
+ * isocurve is a plain linear blend of the two polygons. The blend at parameter v is the half-circle
+ * polygon at the interpolated radius, and radius and height are both linear in v with a constant
+ * ratio — so every V isocurve is an exact circle on one common cone, and slant distance is linear
+ * in v, which is what the expected curvatures below are written against.
+ */
+function makeConePatchFixture() returns map
+{
+    const slants = [CONE_NEAR_SLANT, CONE_FAR_SLANT];
+    var controlPoints = makeArray(4, 0);
+    var weights = makeArray(4, 0);
+    for (var uIndex = 0; uIndex < 4; uIndex += 1)
+    {
+        var row = makeArray(2, vector(0, 0, 0) * meter);
+        for (var vIndex = 0; vIndex < 2; vIndex += 1)
+        {
+            row[vIndex] = halfCirclePolygonPoint(uIndex, slants[vIndex] * CONE_SINE, slants[vIndex] * CONE_COSINE);
+        }
+        controlPoints[uIndex] = row;
+        weights[uIndex] = [HALF_CIRCLE_WEIGHTS[uIndex], HALF_CIRCLE_WEIGHTS[uIndex]];
+    }
+    return {
+            "uDegree" : 3,
+            "vDegree" : 1,
+            "isRational" : true,
+            "isUPeriodic" : false,
+            "isVPeriodic" : false,
+            "controlPoints" : controlPoints,
+            "weights" : weights,
+            "uKnots" : HALF_CIRCLE_KNOTS,
+            "vKnots" : [0, 0, 1, 1]
+        };
+}
+
+/** A planar parallelogram patch with a deliberately SKEWED parameterization — its two isoparametric
+    directions meet at 60 degrees, not 90. A development that quietly assumed an orthogonal
+    parameterization (using sqrt(EG) where the true area element belongs, say) reproduces an
+    orthogonal patch perfectly and shears this one. */
+function makeSkewPlanarPatchFixture() returns map
+{
+    const alongU = vector(0.04, 0, 0);
+    const alongV = vector(0.03 * 0.5, 0.03 * 0.8660254037844386, 0);
+    const patchOrigin = vector(0.01, -0.02, 0.005);
+    var controlPoints = makeArray(2, 0);
+    for (var uIndex = 0; uIndex < 2; uIndex += 1)
+    {
+        var row = makeArray(2, vector(0, 0, 0) * meter);
+        for (var vIndex = 0; vIndex < 2; vIndex += 1)
+        {
+            row[vIndex] = (patchOrigin + uIndex * alongU + vIndex * alongV) * meter;
+        }
+        controlPoints[uIndex] = row;
+    }
+    return {
+            "uDegree" : 1,
+            "vDegree" : 1,
+            "isRational" : false,
+            "isUPeriodic" : false,
+            "isVPeriodic" : false,
+            "controlPoints" : controlPoints,
+            "uKnots" : [0, 0, 1, 1],
+            "vKnots" : [0, 0, 1, 1]
+        };
+}
+
+/** Absolute agreement, in whatever units both sides carry. Deliberately NOT a relative test: most
+    of the quantities checked below are curvatures expected to VANISH, where a relative tolerance
+    means nothing, so every call site states the scale it will accept explicitly. */
+function quantitiesAgree(actual, expected, tolerance) returns boolean
+{
+    return abs(actual - expected) <= tolerance;
+}
+
+/** Every control point scaled about the origin — the fixture generator for the uniform-stretch
+    calibration, where the answer is the scale factor itself in every direction. */
+function scaleSurfaceControlPoints(surface is map, factor is number) returns map
+{
+    var scaled = surface;
+    var grid = makeArray(size(surface.controlPoints), 0);
+    for (var rowIndex = 0; rowIndex < size(surface.controlPoints); rowIndex += 1)
+    {
+        var row = makeArray(size(surface.controlPoints[0]), surface.controlPoints[0][0]);
+        for (var columnIndex = 0; columnIndex < size(surface.controlPoints[0]); columnIndex += 1)
+        {
+            row[columnIndex] = factor * surface.controlPoints[rowIndex][columnIndex];
+        }
+        grid[rowIndex] = row;
+    }
+    scaled.controlPoints = grid;
+    return scaled;
+}
+
+/** A developed 2D grid lifted into the Z = 0 plane. Fundamental forms need a cross product and so
+    need three components; this is the same lift the flattening feature performs before fitting. */
+function liftPlanarGridToSpace(planarGrid is array) returns array
+{
+    var lifted = makeArray(size(planarGrid), 0);
+    for (var rowIndex = 0; rowIndex < size(planarGrid); rowIndex += 1)
+    {
+        var row = makeArray(size(planarGrid[0]), vector(0, 0, 0) * meter);
+        for (var columnIndex = 0; columnIndex < size(planarGrid[0]); columnIndex += 1)
+        {
+            const planarPoint = planarGrid[rowIndex][columnIndex];
+            row[columnIndex] = vector(planarPoint[0], planarPoint[1], 0 * meter);
+        }
+        lifted[rowIndex] = row;
+    }
+    return lifted;
+}
+
+/** Develop a surface at its own Greville abscissae with the base curve on the V arc-length median,
+    then interpolate the result back over its own knots — the exact pipeline the flattening feature
+    runs per face, condensed here so the vectors below can measure it end to end. */
+function developAndFitFlatSurface(surface is map, stepsBetweenStations is number) returns map
+{
+    const uStations = grevilleAbscissae(surface.uKnots, surface.uDegree);
+    const vStations = grevilleAbscissae(surface.vKnots, surface.vDegree);
+    const development = developSurfaceIsocurveGrid(surface, uStations, vStations,
+        parameterAtDirectionArcLengthFraction(surface, false, 0.5), stepsBetweenStations, false);
+    return interpolateBSplineSurfaceThroughGridAtParameters(liftPlanarGridToSpace(development.planarGrid),
+        surface.uDegree, surface.vDegree, uStations, vStations, surface.uKnots, surface.vKnots);
+}
+
+/** The largest departure of either stretch ratio from 1 over a parameter sample set — the single
+    number the flattening feature reports as "this pattern stretches by at most this much". */
+function worstStretchDeparture(sourceSurface is map, flatSurface is map, uParameters is array, vParameters is array) returns number
+{
+    var worst = 0;
+    for (var uParameter in uParameters)
+    {
+        for (var vParameter in vParameters)
+        {
+            const distortion = metricDistortionBetweenSurfaces(sourceSurface, flatSurface, uParameter, vParameter);
+            worst = max(worst, max(abs(distortion.maximumStretchRatio - 1), abs(distortion.minimumStretchRatio - 1)));
+        }
+    }
+    return worst;
+}
+
+/** The apex a developed cone ruling points at: walk back along the ruling from its near end by the
+    near slant distance. Every ruling must produce the same point. */
+function developedConeApex(planarGrid is array, uIndex is number) returns Vector
+{
+    return planarGrid[uIndex][0] -
+        (CONE_NEAR_SLANT * meter) * normalize(planarGrid[uIndex][1] - planarGrid[uIndex][0]);
+}
+
+/** The largest disagreement between the apexes implied by each of a developed cone's rulings. */
+function coneApexDisagreement(cone is map, uStations is array, vStations is array, baseVParameter is number,
+    stepsBetweenStations is number) returns ValueWithUnits
+{
+    const planarGrid = developSurfaceIsocurveGrid(cone, uStations, vStations, baseVParameter,
+        stepsBetweenStations, false).planarGrid;
+    const referenceApex = developedConeApex(planarGrid, 0);
+    var worst = 0 * meter;
+    for (var uIndex = 1; uIndex < size(uStations); uIndex += 1)
+    {
+        worst = max(worst, norm(developedConeApex(planarGrid, uIndex) - referenceApex));
+    }
+    return worst;
+}
+
+function runGrevilleAbscissaeVector(passCount is box, failures is box, printPassing is boolean)
+{
+    try
+    {
+        // A single clamped cubic Bezier: each abscissa averages three consecutive knots from index
+        // 1, giving 0, 1/3, 2/3, 1.
+        recordCheck(passCount, failures, knotVectorsMatch(grevilleAbscissae(HALF_CIRCLE_KNOTS, 3), [0, 1 / 3, 2 / 3, 1]),
+            "GREVILLE: a clamped cubic Bezier's abscissae are 0, 1/3, 2/3, 1", printPassing);
+
+        // Degree 1 is the interpolating case: every abscissa IS a knot, so the control polygon and
+        // the curve share a parameterization.
+        recordCheck(passCount, failures, knotVectorsMatch(grevilleAbscissae([0, 0, 0.4, 1, 1], 1), [0, 0.4, 1]),
+            "GREVILLE: at degree 1 the abscissae are the interior knots themselves", printPassing);
+
+        // An interior knot at multiplicity == degree puts one abscissa exactly ON it and crowds its
+        // neighbours in — the effect the arc-length section's doc comment describes, checked rather
+        // than asserted, and the reason a rational circle's net bunches at its arc joints.
+        recordCheck(passCount, failures,
+            knotVectorsMatch(grevilleAbscissae([0, 0, 0, 0, 0.5, 0.5, 0.5, 1, 1, 1, 1], 3),
+                [0, 1 / 6, 1 / 3, 0.5, 2 / 3, 5 / 6, 1]),
+            "GREVILLE: a degree-multiplicity interior knot carries an abscissa exactly onto it", printPassing);
+
+        // Strictly increasing on every fixture here, which is the property the prescribed
+        // interpolation operator's nonsingularity rests on.
+        var strictlyIncreasing = true;
+        for (var surface in [makeHalfCylinderPatchFixture(), makeConePatchFixture(), makeClampedSurfaceFixture(),
+                makeAnalyticParaboloidPatchFixture(), makeSkewPlanarPatchFixture()])
+        {
+            for (var abscissae in [grevilleAbscissae(surface.uKnots, surface.uDegree),
+                    grevilleAbscissae(surface.vKnots, surface.vDegree)])
+            {
+                for (var index = 1; index < size(abscissae); index += 1)
+                {
+                    if (abscissae[index] <= abscissae[index - 1])
+                    {
+                        strictlyIncreasing = false;
+                    }
+                }
+            }
+        }
+        recordCheck(passCount, failures, strictlyIncreasing,
+            "GREVILLE: every fixture's abscissae strictly increase, so its interpolation system is nonsingular",
+            printPassing);
+    }
+    catch (error)
+    {
+        recordCheck(passCount, failures, false, "GREVILLE: threw an error: " ~ error, printPassing);
+    }
+}
+
+function runFundamentalFormsVector(passCount is box, failures is box, printPassing is boolean)
+{
+    try
+    {
+        // S(u, v) = (u, v, u^2 + v^2) centimetres. Su = (1, 0, 2u), Sv = (0, 1, 2v),
+        // Suu = Svv = (0, 0, 2), Suv = 0. At the origin the parameterization is orthonormal and the
+        // normal is +Z, so E = G = 1 cm^2, F = 0, L = N = 2 cm, M = 0.
+        const paraboloid = makeAnalyticParaboloidPatchFixture();
+        const atOrigin = evaluateBSplineSurfaceFundamentalForms(paraboloid, 0, 0);
+        const squareTolerance = 1e-12 * centimeter * centimeter;
+        const lengthTolerance = 1e-12 * centimeter;
+        recordCheck(passCount, failures,
+            quantitiesAgree(atOrigin.firstFormE, 1 * centimeter * centimeter, squareTolerance) &&
+            quantitiesAgree(atOrigin.firstFormF, 0 * centimeter * centimeter, squareTolerance) &&
+            quantitiesAgree(atOrigin.firstFormG, 1 * centimeter * centimeter, squareTolerance),
+            "FORMS: the paraboloid's first fundamental form at the origin is E = G = 1, F = 0", printPassing);
+        recordCheck(passCount, failures,
+            quantitiesAgree(atOrigin.secondFormL, 2 * centimeter, lengthTolerance) &&
+            quantitiesAgree(atOrigin.secondFormM, 0 * centimeter, lengthTolerance) &&
+            quantitiesAgree(atOrigin.secondFormN, 2 * centimeter, lengthTolerance),
+            "FORMS: the paraboloid's second fundamental form at the origin is L = N = 2, M = 0", printPassing);
+
+        // Away from the origin the first form is still closed form: F = Su.Sv = 4uv.
+        var offOriginMatches = true;
+        for (var uParameter in [0.25, 0.6, 1])
+        {
+            for (var vParameter in [0.3, 0.9])
+            {
+                const forms = evaluateBSplineSurfaceFundamentalForms(paraboloid, uParameter, vParameter);
+                if (!quantitiesAgree(forms.firstFormE, (1 + 4 * uParameter * uParameter) * centimeter * centimeter, squareTolerance) ||
+                    !quantitiesAgree(forms.firstFormF, 4 * uParameter * vParameter * centimeter * centimeter, squareTolerance) ||
+                    !quantitiesAgree(forms.firstFormG, (1 + 4 * vParameter * vParameter) * centimeter * centimeter, squareTolerance))
+                {
+                    offOriginMatches = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, offOriginMatches,
+            "FORMS: E, F, G match (1 + 4u^2, 4uv, 1 + 4v^2) away from the origin", printPassing);
+
+        // The refactor guard: curvature must still be assembled from exactly these numbers.
+        var agreesWithCurvature = true;
+        for (var uParameter in [0.2, 0.75])
+        {
+            for (var vParameter in [0.1, 0.85])
+            {
+                const forms = evaluateBSplineSurfaceFundamentalForms(paraboloid, uParameter, vParameter);
+                const curvature = evaluateBSplineSurfaceCurvature(paraboloid, uParameter, vParameter);
+                const discriminant = forms.firstFormE * forms.firstFormG - forms.firstFormF * forms.firstFormF;
+                const gaussian = (forms.secondFormL * forms.secondFormN - forms.secondFormM * forms.secondFormM) / discriminant;
+                if (!quantitiesAgree(gaussian, curvature.gaussianCurvature, 1e-9 / centimeter / centimeter) ||
+                    !pointsMatch(forms.normal, curvature.normal))
+                {
+                    agreesWithCurvature = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, agreesWithCurvature,
+            "FORMS: Gaussian curvature rebuilt from the forms matches evaluateBSplineSurfaceCurvature", printPassing);
+
+        // Developable is exactly the K = 0 case, which is what makes the flattening feature's
+        // screening test a curvature question rather than a surface-type question.
+        var cylinderIsFlatIntrinsically = true;
+        const cylinder = makeHalfCylinderPatchFixture();
+        for (var uParameter in [0, 0.25, 0.5, 0.75, 1])
+        {
+            for (var vParameter in [0, 0.5, 1])
+            {
+                if (!quantitiesAgree(evaluateBSplineSurfaceCurvature(cylinder, uParameter, vParameter).gaussianCurvature,
+                        0 / meter / meter, 1e-9 / meter / meter))
+                {
+                    cylinderIsFlatIntrinsically = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, cylinderIsFlatIntrinsically,
+            "FORMS: the half cylinder has zero Gaussian curvature everywhere sampled", printPassing);
+    }
+    catch (error)
+    {
+        recordCheck(passCount, failures, false, "FORMS: threw an error: " ~ error, printPassing);
+    }
+}
+
+function runGeodesicCurvatureVector(passCount is box, failures is box, printPassing is boolean)
+{
+    try
+    {
+        // ---- Cylinder: BOTH families are geodesics, which is why a cylinder unrolls. ----
+        const cylinder = makeHalfCylinderPatchFixture();
+        const cylinderTolerance = 1e-9 / (HALF_CYLINDER_RADIUS * meter); // 1e-9 of the circle's own curvature
+        var cylinderGeodesicsVanish = true;
+        var cylinderCurvatureIsAllNormal = true;
+        for (var uParameter in [0, 0.2, 0.5, 0.8, 1])
+        {
+            for (var vParameter in [0, 0.5, 1])
+            {
+                const alongU = evaluateIsocurveGeodesicCurvature(cylinder, uParameter, vParameter, true);
+                const alongV = evaluateIsocurveGeodesicCurvature(cylinder, uParameter, vParameter, false);
+                if (!quantitiesAgree(alongU.geodesicCurvature, 0 / meter, cylinderTolerance) ||
+                    !quantitiesAgree(alongV.geodesicCurvature, 0 / meter, cylinderTolerance))
+                {
+                    cylinderGeodesicsVanish = false;
+                }
+                // The cross-section's curvature is entirely NORMAL, at 1/r — all of it directed out
+                // of the surface. The ruling is straight and so has neither kind.
+                if (!quantitiesAgree(abs(alongU.normalCurvature), 1 / (HALF_CYLINDER_RADIUS * meter), cylinderTolerance) ||
+                    !quantitiesAgree(alongV.normalCurvature, 0 / meter, cylinderTolerance))
+                {
+                    cylinderCurvatureIsAllNormal = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, cylinderGeodesicsVanish,
+            "GEODESIC: both isocurve families of a cylinder have zero geodesic curvature", printPassing);
+        recordCheck(passCount, failures, cylinderCurvatureIsAllNormal,
+            "GEODESIC: the cylinder's cross-section carries all its curvature normally, at 1/r", printPassing);
+
+        // ---- Cone: the parallel circle at slant L has geodesic curvature exactly 1/L. ----
+        const cone = makeConePatchFixture();
+        var coneMagnitudeMatches = true;
+        var coneSignIsConsistent = true;
+        var coneRulingIsGeodesic = true;
+        var firstSignIsNegative = undefined;
+        for (var vParameter in [0, 0.25, 0.5, 0.75, 1])
+        {
+            const slant = (CONE_NEAR_SLANT + vParameter * (CONE_FAR_SLANT - CONE_NEAR_SLANT)) * meter;
+            for (var uParameter in [0, 0.3, 0.7, 1])
+            {
+                const alongU = evaluateIsocurveGeodesicCurvature(cone, uParameter, vParameter, true);
+                const alongV = evaluateIsocurveGeodesicCurvature(cone, uParameter, vParameter, false);
+                if (!quantitiesAgree(abs(alongU.geodesicCurvature), 1 / slant, 1e-9 / slant))
+                {
+                    coneMagnitudeMatches = false;
+                }
+                if (firstSignIsNegative == undefined)
+                {
+                    firstSignIsNegative = alongU.geodesicCurvature < 0 / meter;
+                }
+                else if ((alongU.geodesicCurvature < 0 / meter) != firstSignIsNegative)
+                {
+                    coneSignIsConsistent = false;
+                }
+                if (!quantitiesAgree(alongV.geodesicCurvature, 0 / meter, 1e-9 / slant))
+                {
+                    coneRulingIsGeodesic = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, coneMagnitudeMatches,
+            "GEODESIC: the cone's parallel circle has geodesic curvature 1/L at slant distance L", printPassing);
+        recordCheck(passCount, failures, coneSignIsConsistent,
+            "GEODESIC: that curvature keeps one sign over the whole patch", printPassing);
+        recordCheck(passCount, failures, coneRulingIsGeodesic,
+            "GEODESIC: the cone's rulings are geodesics", printPassing);
+        // The derived orientation convention, checked SEPARATELY so a disagreement here cannot
+        // obscure the magnitude results above: the fixture's normal is normalize(Su x Sv) with U the
+        // circumferential direction, which is the opposite handedness to the slant-then-angle frame
+        // the 1/L derivation is written in, so the signed value is -1/L.
+        recordCheck(passCount, failures, firstSignIsNegative == true,
+            "GEODESIC: the sign follows normalize(Su x Sv), giving -1/L for this fixture's U ordering", printPassing);
+
+        // ---- Plane: nothing curves, intrinsically or otherwise, even skewed. ----
+        const plane = makeSkewPlanarPatchFixture();
+        var planeHasNoCurvature = true;
+        for (var uParameter in [0, 0.5, 1])
+        {
+            for (var vParameter in [0, 0.5, 1])
+            {
+                const alongU = evaluateIsocurveGeodesicCurvature(plane, uParameter, vParameter, true);
+                const alongV = evaluateIsocurveGeodesicCurvature(plane, uParameter, vParameter, false);
+                if (!quantitiesAgree(alongU.geodesicCurvature, 0 / meter, 1e-9 / meter) ||
+                    !quantitiesAgree(alongV.geodesicCurvature, 0 / meter, 1e-9 / meter) ||
+                    !quantitiesAgree(alongU.normalCurvature, 0 / meter, 1e-9 / meter))
+                {
+                    planeHasNoCurvature = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, planeHasNoCurvature,
+            "GEODESIC: a skewed planar patch has neither geodesic nor normal curvature", printPassing);
+    }
+    catch (error)
+    {
+        recordCheck(passCount, failures, false, "GEODESIC: threw an error: " ~ error, printPassing);
+    }
+}
+
+function runPrescribedInterpolationVector(passCount is box, failures is box, printPassing is boolean)
+{
+    try
+    {
+        // REPRODUCTION: sample a non-rational surface at its own Greville abscissae and interpolate
+        // the samples back over its own knots. The result must be the surface itself, control point
+        // for control point. This is the property the flattening feature leans on when it claims the
+        // fitted flat surface lives in the SOURCE'S parameterization — which is what makes the trim
+        // loops transferable verbatim.
+        for (var fixture in [makeClampedSurfaceFixture(), makeAnalyticParaboloidPatchFixture(),
+                makeSkewPlanarPatchFixture()])
+        {
+            const uStations = grevilleAbscissae(fixture.uKnots, fixture.uDegree);
+            const vStations = grevilleAbscissae(fixture.vKnots, fixture.vDegree);
+            var grid = makeArray(size(uStations), 0);
+            for (var uIndex = 0; uIndex < size(uStations); uIndex += 1)
+            {
+                var row = makeArray(size(vStations), fixture.controlPoints[0][0]);
+                for (var vIndex = 0; vIndex < size(vStations); vIndex += 1)
+                {
+                    row[vIndex] = evaluateBSplineSurfacePoint(fixture, uStations[uIndex], vStations[vIndex]);
+                }
+                grid[uIndex] = row;
+            }
+            const rebuilt = interpolateBSplineSurfaceThroughGridAtParameters(grid, fixture.uDegree, fixture.vDegree,
+                uStations, vStations, fixture.uKnots, fixture.vKnots);
+
+            var controlPointsMatch = size(rebuilt.controlPoints) == size(fixture.controlPoints);
+            if (controlPointsMatch)
+            {
+                for (var uIndex = 0; uIndex < size(uStations); uIndex += 1)
+                {
+                    for (var vIndex = 0; vIndex < size(vStations); vIndex += 1)
+                    {
+                        if (!pointsMatch(rebuilt.controlPoints[uIndex][vIndex], fixture.controlPoints[uIndex][vIndex]))
+                        {
+                            controlPointsMatch = false;
+                        }
+                    }
+                }
+            }
+            recordCheck(passCount, failures, controlPointsMatch,
+                "PRESCRIBED-INTERPOLATE: a " ~ size(uStations) ~ "x" ~ size(vStations) ~
+                " fixture is reproduced exactly from its own Greville samples", printPassing);
+            recordCheck(passCount, failures,
+                knotVectorsMatch(rebuilt.uKnots, fixture.uKnots) && knotVectorsMatch(rebuilt.vKnots, fixture.vKnots),
+                "PRESCRIBED-INTERPOLATE: the fitted surface keeps the " ~ size(uStations) ~ "x" ~ size(vStations) ~
+                " knots it was given", printPassing);
+        }
+
+        // The guard that matters most in practice, because getting it wrong would be silent: the fit
+        // has exactly one control point per data point, so a mismatched count must throw.
+        var rejectedMismatchedCounts = false;
+        try silent
+        {
+            const fixture = makeAnalyticParaboloidPatchFixture();
+            interpolateBSplineSurfaceThroughGridAtParameters([[fixture.controlPoints[0][0]]], 2, 2,
+                [0], [0], fixture.uKnots, fixture.vKnots);
+        }
+        catch
+        {
+            rejectedMismatchedCounts = true;
+        }
+        recordCheck(passCount, failures, rejectedMismatchedCounts,
+            "PRESCRIBED-INTERPOLATE: a grid whose size does not match the knot vectors is rejected", printPassing);
+    }
+    catch (error)
+    {
+        recordCheck(passCount, failures, false, "PRESCRIBED-INTERPOLATE: threw an error: " ~ error, printPassing);
+    }
+}
+
+function runDevelopmentVector(passCount is box, failures is box, printPassing is boolean)
+{
+    try
+    {
+        // ---- The cylinder develops to a rectangle. ----
+        const cylinder = makeHalfCylinderPatchFixture();
+        const uStations = grevilleAbscissae(cylinder.uKnots, cylinder.uDegree); // 0, 1/3, 2/3, 1
+        const vStations = grevilleAbscissae(cylinder.vKnots, cylinder.vDegree); // 0, 1
+        const cylinderBaseV = parameterAtDirectionArcLengthFraction(cylinder, false, 0.5);
+        recordCheck(passCount, failures, abs(cylinderBaseV - 0.5) < 1e-6,
+            "DEVELOP: the arc-length median of a constant-speed ruling is its parameter midpoint", printPassing);
+
+        const cylinderGrid = developSurfaceIsocurveGrid(cylinder, uStations, vStations, cylinderBaseV, 16, false).planarGrid;
+        const rectangleTolerance = 1e-9 * HALF_CYLINDER_RADIUS * meter;
+
+        var isRectangular = true;
+        for (var uIndex = 0; uIndex < size(uStations); uIndex += 1)
+        {
+            // Every ruling runs straight across, changing only the second coordinate, and it is
+            // centred on the base curve because the base curve sits at the ruling's midpoint.
+            if (!quantitiesAgree(cylinderGrid[uIndex][0][0], cylinderGrid[uIndex][1][0], rectangleTolerance) ||
+                !quantitiesAgree(cylinderGrid[uIndex][0][1], -0.5 * HALF_CYLINDER_HEIGHT * meter, rectangleTolerance) ||
+                !quantitiesAgree(cylinderGrid[uIndex][1][1], 0.5 * HALF_CYLINDER_HEIGHT * meter, rectangleTolerance))
+            {
+                isRectangular = false;
+            }
+        }
+        recordCheck(passCount, failures, isRectangular,
+            "DEVELOP: the half cylinder develops to a rectangle of the ruling's own height", printPassing);
+
+        const developedWidth = cylinderGrid[size(uStations) - 1][0][0] - cylinderGrid[0][0][0];
+        recordCheck(passCount, failures,
+            quantitiesAgree(developedWidth, PI * HALF_CYLINDER_RADIUS * meter, 1e-6 * HALF_CYLINDER_RADIUS * meter),
+            "DEVELOP: its width is half the circumference, pi * r", printPassing);
+
+        var advancesMonotonically = true;
+        for (var uIndex = 1; uIndex < size(uStations); uIndex += 1)
+        {
+            if (cylinderGrid[uIndex][0][0] <= cylinderGrid[uIndex - 1][0][0])
+            {
+                advancesMonotonically = false;
+            }
+        }
+        recordCheck(passCount, failures, advancesMonotonically,
+            "DEVELOP: the developed base curve advances monotonically", printPassing);
+
+        // ---- The cone develops to a sector: every ruling points at one apex. ----
+        const cone = makeConePatchFixture();
+        const coneUStations = grevilleAbscissae(cone.uKnots, cone.uDegree);
+        const coneVStations = grevilleAbscissae(cone.vKnots, cone.vDegree);
+        const coneBaseV = parameterAtDirectionArcLengthFraction(cone, false, 0.5);
+        const fineApexSpread = coneApexDisagreement(cone, coneUStations, coneVStations, coneBaseV, 16);
+        const coarseApexSpread = coneApexDisagreement(cone, coneUStations, coneVStations, coneBaseV, 2);
+        recordCheck(passCount, failures, fineApexSpread <= 1e-6 * CONE_FAR_SLANT * meter,
+            "DEVELOP: the cone's developed rulings all meet at one apex (spread " ~
+            toString(fineApexSpread / millimeter) ~ " mm)", printPassing);
+        recordCheck(passCount, failures, fineApexSpread < coarseApexSpread,
+            "DEVELOP: going from 2 to 16 integration steps per station tightens that agreement (coarse spread " ~
+            toString(coarseApexSpread / millimeter) ~ " mm)", printPassing);
+
+        const coneGrid = developSurfaceIsocurveGrid(cone, coneUStations, coneVStations, coneBaseV, 16, false).planarGrid;
+        const coneApex = developedConeApex(coneGrid, 0);
+        var slantDistancesMatch = true;
+        for (var uIndex = 0; uIndex < size(coneUStations); uIndex += 1)
+        {
+            for (var vIndex = 0; vIndex < size(coneVStations); vIndex += 1)
+            {
+                const expectedSlant = (vIndex == 0 ? CONE_NEAR_SLANT : CONE_FAR_SLANT) * meter;
+                if (!quantitiesAgree(norm(coneGrid[uIndex][vIndex] - coneApex), expectedSlant,
+                        1e-6 * CONE_FAR_SLANT * meter))
+                {
+                    slantDistancesMatch = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, slantDistancesMatch,
+            "DEVELOP: every developed cone point sits at its own slant distance from that apex", printPassing);
+
+        // ---- A plane develops to a congruent copy of itself. ----
+        const plane = makeSkewPlanarPatchFixture();
+        const planeStations = [0, 1];
+        const planeGrid = developSurfaceIsocurveGrid(plane, planeStations, planeStations, 0.5, 8, false).planarGrid;
+        var distancesPreserved = true;
+        for (var firstU in [0, 1])
+        {
+            for (var firstV in [0, 1])
+            {
+                for (var secondU in [0, 1])
+                {
+                    for (var secondV in [0, 1])
+                    {
+                        const spaceDistance = norm(
+                            evaluateBSplineSurfacePoint(plane, planeStations[firstU], planeStations[firstV]) -
+                            evaluateBSplineSurfacePoint(plane, planeStations[secondU], planeStations[secondV]));
+                        const layoutDistance = norm(planeGrid[firstU][firstV] - planeGrid[secondU][secondV]);
+                        if (!quantitiesAgree(layoutDistance, spaceDistance, 1e-9 * meter))
+                        {
+                            distancesPreserved = false;
+                        }
+                    }
+                }
+            }
+        }
+        recordCheck(passCount, failures, distancesPreserved,
+            "DEVELOP: developing a skewed planar patch preserves all its pairwise distances", printPassing);
+
+        // ---- Mirroring reflects the finished layout and nothing else. ----
+        const mirroredGrid = developSurfaceIsocurveGrid(plane, planeStations, planeStations, 0.5, 8, true).planarGrid;
+        var mirrorIsReflection = true;
+        for (var uIndex = 0; uIndex < 2; uIndex += 1)
+        {
+            for (var vIndex = 0; vIndex < 2; vIndex += 1)
+            {
+                if (!quantitiesAgree(mirroredGrid[uIndex][vIndex][0], planeGrid[uIndex][vIndex][0], 1e-12 * meter) ||
+                    !quantitiesAgree(mirroredGrid[uIndex][vIndex][1], -planeGrid[uIndex][vIndex][1], 1e-12 * meter))
+                {
+                    mirrorIsReflection = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, mirrorIsReflection,
+            "DEVELOP: the mirrored flag reflects the finished layout across the X axis", printPassing);
+
+        // ---- Guard. ----
+        var rejectedNonIncreasingStations = false;
+        try silent
+        {
+            developSurfaceIsocurveGrid(plane, [0, 1], [0.5, 0.5], 0.5, 4, false);
+        }
+        catch
+        {
+            rejectedNonIncreasingStations = true;
+        }
+        recordCheck(passCount, failures, rejectedNonIncreasingStations,
+            "DEVELOP: repeated station parameters are rejected rather than silently folded", printPassing);
+    }
+    catch (error)
+    {
+        recordCheck(passCount, failures, false, "DEVELOP: threw an error: " ~ error, printPassing);
+    }
+}
+
+function runMetricDistortionVector(passCount is box, failures is box, printPassing is boolean)
+{
+    try
+    {
+        const paraboloid = makeAnalyticParaboloidPatchFixture();
+
+        // A surface against itself is the identity map: no stretch, no shear, no area change.
+        var identityIsExact = true;
+        for (var uParameter in [0.1, 0.5, 0.9])
+        {
+            for (var vParameter in [0.2, 0.8])
+            {
+                const distortion = metricDistortionBetweenSurfaces(paraboloid, paraboloid, uParameter, vParameter);
+                if (abs(distortion.maximumStretchRatio - 1) > 1e-9 || abs(distortion.minimumStretchRatio - 1) > 1e-9 ||
+                    abs(distortion.areaRatio - 1) > 1e-9 ||
+                    !quantitiesAgree(distortion.isoparametricAngleChange, 0 * radian, 1e-9 * radian))
+                {
+                    identityIsExact = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, identityIsExact,
+            "DISTORTION: a surface measured against itself reports no distortion at all", printPassing);
+
+        // A uniform scale is the calibration case: both stretch ratios ARE the factor, the area
+        // ratio is its square, and no angle changes.
+        const scaleFactor = 1.1;
+        const scaled = scaleSurfaceControlPoints(paraboloid, scaleFactor);
+        var uniformScaleIsExact = true;
+        for (var uParameter in [0.15, 0.55, 0.95])
+        {
+            for (var vParameter in [0.35, 0.75])
+            {
+                const distortion = metricDistortionBetweenSurfaces(paraboloid, scaled, uParameter, vParameter);
+                if (abs(distortion.maximumStretchRatio - scaleFactor) > 1e-9 ||
+                    abs(distortion.minimumStretchRatio - scaleFactor) > 1e-9 ||
+                    abs(distortion.areaRatio - scaleFactor * scaleFactor) > 1e-9 ||
+                    !quantitiesAgree(distortion.isoparametricAngleChange, 0 * radian, 1e-9 * radian))
+                {
+                    uniformScaleIsExact = false;
+                }
+            }
+        }
+        recordCheck(passCount, failures, uniformScaleIsExact,
+            "DISTORTION: a uniform scale by 1.1 reports both stretch ratios as 1.1 and no shear", printPassing);
+
+        // ---- End to end: develop, refit, and measure what the round trip cost. ----
+        const sampleUParameters = [0.15, 0.5, 0.85];
+        const sampleVParameters = [0.25, 0.75];
+
+        // A plane flattens exactly, so the whole pipeline must report essentially nothing. This is
+        // the vector that would catch a development which is subtly not an isometry.
+        const plane = makeSkewPlanarPatchFixture();
+        const planeDeparture = worstStretchDeparture(plane, developAndFitFlatSurface(plane, 8),
+            sampleUParameters, sampleVParameters);
+        recordCheck(passCount, failures, planeDeparture < 1e-9,
+            "DISTORTION: developing and refitting a planar patch is distortion-free to 1e-9", printPassing);
+
+        // The cylinder is developable, so the DEVELOPMENT is exact — but the flat surface is fitted
+        // over the source's own rational cubic knots with a NON-rational spline, and the map from
+        // parameter to arc length on a rational circle is not a cubic polynomial. The residue here
+        // is therefore the FIT'S, not the development's, and it is precisely why the feature offers
+        // a "refine flat fit" option: refining the source's U direction must shrink it.
+        const cylinder = makeHalfCylinderPatchFixture();
+        const coarseDeparture = worstStretchDeparture(cylinder, developAndFitFlatSurface(cylinder, 12),
+            sampleUParameters, sampleVParameters);
+        const refinedCylinder = refineSurfaceToControlPointCounts(cylinder, 12, 2);
+        const refinedDeparture = worstStretchDeparture(refinedCylinder, developAndFitFlatSurface(refinedCylinder, 12),
+            sampleUParameters, sampleVParameters);
+        recordCheck(passCount, failures, refinedDeparture < coarseDeparture,
+            "DISTORTION: refining the fit space shrinks the cylinder's fit residue (" ~
+            toString(round(coarseDeparture * 100000) / 1000) ~ "% down to " ~
+            toString(round(refinedDeparture * 100000) / 1000) ~ "%)", printPassing);
+        recordCheck(passCount, failures, refinedDeparture < 0.005,
+            "DISTORTION: a refined developable surface flattens to better than half a percent", printPassing);
+
+        // A paraboloid has Gaussian curvature everywhere, so no isometry exists and the report has
+        // to SAY SO rather than quietly returning a layout that looks fine. Measured through the
+        // identical pipeline as the plane above, which is what makes the contrast meaningful.
+        const paraboloidDeparture = worstStretchDeparture(paraboloid, developAndFitFlatSurface(paraboloid, 12),
+            sampleUParameters, sampleVParameters);
+        recordCheck(passCount, failures, paraboloidDeparture > 1e-4,
+            "DISTORTION: a doubly curved patch reports real distortion (" ~
+            toString(round(paraboloidDeparture * 100000) / 1000) ~ "%) instead of a clean flatten", printPassing);
+    }
+    catch (error)
+    {
+        recordCheck(passCount, failures, false, "DISTORTION: threw an error: " ~ error, printPassing);
+    }
+}
+
+function runPointInversionVector(passCount is box, failures is box, printPassing is boolean)
+{
+    try
+    {
+        // ROUND TRIP: evaluate at a known parameter, invert, and demand the parameter back. Run
+        // across a non-rational multi-span fixture, an exact rational one, and a degree-1 direction,
+        // because the rational quotient rule and the low-degree case are where an inversion written
+        // against the polynomial form quietly stops working.
+        const probeParameters = [[0.2, 0.35], [0.5, 0.5], [0.85, 0.15], [0, 0.5], [1, 1], [0.5, 0]];
+        for (var fixture in [makeClampedSurfaceFixture(), makeHalfCylinderPatchFixture(), makeConePatchFixture()])
+        {
+            var recoveredEverywhere = true;
+            var convergedEverywhere = true;
+            var worstIterations = 0;
+            for (var probe in probeParameters)
+            {
+                const target = evaluateBSplineSurfacePoint(fixture, probe[0], probe[1]);
+                const inverted = invertBSplineSurfacePointWithGridSeed(fixture, target, 3);
+                worstIterations = max(worstIterations, inverted.iterations);
+                if (!inverted.converged)
+                {
+                    convergedEverywhere = false;
+                }
+                // The PARAMETER is checked through the point it names, not compared directly: on a
+                // surface with a degenerate or near-degenerate direction two parameters can name the
+                // same point, and the answer we actually need is the point.
+                if (inverted.distance > 1e-9 * meter)
+                {
+                    recoveredEverywhere = false;
+                }
+            }
+            recordCheck(passCount, failures, recoveredEverywhere,
+                "INVERT: every sampled point of a " ~ fixture.uDegree ~ "x" ~ fixture.vDegree ~
+                " fixture is relocated to within a nanometre", printPassing);
+            recordCheck(passCount, failures, convergedEverywhere,
+                "INVERT: every inversion reported convergence (worst " ~ worstIterations ~ " of " ~
+                POINT_INVERSION_MAXIMUM_ITERATIONS ~ " iterations)", printPassing);
+        }
+
+        // OFF-SURFACE: a point outside the cylinder must land on the analytic foot of the
+        // perpendicular — same height, radially projected onto the circle. This is the check that a
+        // point-coincidence-only convergence test would pass by stopping early.
+        const cylinder = makeHalfCylinderPatchFixture();
+        const probeHeight = 0.4 * HALF_CYLINDER_HEIGHT;
+        const offSurfacePoint = vector(0, 2 * HALF_CYLINDER_RADIUS, probeHeight) * meter;
+        const projected = invertBSplineSurfacePointWithGridSeed(cylinder, offSurfacePoint, 4);
+        const projectedPoint = evaluateBSplineSurfacePoint(cylinder, projected.uParameter, projected.vParameter);
+        recordCheck(passCount, failures,
+            pointsMatch(projectedPoint, vector(0, HALF_CYLINDER_RADIUS, probeHeight) * meter),
+            "INVERT: a point off the cylinder lands on the analytic foot of the perpendicular", printPassing);
+        recordCheck(passCount, failures,
+            quantitiesAgree(projected.distance, HALF_CYLINDER_RADIUS * meter, 1e-9 * meter),
+            "INVERT: and reports the true distance to it", printPassing);
+
+        // BAD SEED: Newton started at the far corner of the domain must still be rescued by the
+        // grid entry point. Started there DIRECTLY it is allowed to fail — that is the whole reason
+        // the seeded overload exists — so only the grid-seeded call is asserted.
+        var badSeedsRecovered = true;
+        for (var probe in probeParameters)
+        {
+            const target = evaluateBSplineSurfacePoint(cylinder, probe[0], probe[1]);
+            if (invertBSplineSurfacePointWithGridSeed(cylinder, target, 4).distance > 1e-9 * meter)
+            {
+                badSeedsRecovered = false;
+            }
+        }
+        recordCheck(passCount, failures, badSeedsRecovered,
+            "INVERT: the grid-seeded entry point finds every target without a caller-supplied seed", printPassing);
+
+        // The returned parameter is always inside the domain, whatever the target was — a caller
+        // feeding it back into an evaluator has no clamping of its own to do.
+        const farAwayPoint = vector(10, 10, 10) * meter;
+        const clamped = invertBSplineSurfacePointWithGridSeed(cylinder, farAwayPoint, 3);
+        recordCheck(passCount, failures,
+            clamped.uParameter >= 0 && clamped.uParameter <= 1 && clamped.vParameter >= 0 && clamped.vParameter <= 1,
+            "INVERT: a far-off target still returns an in-domain parameter", printPassing);
+    }
+    catch (error)
+    {
+        recordCheck(passCount, failures, false, "INVERT: threw an error: " ~ error, printPassing);
+    }
+}
+
+function runRigidRegistrationVector(passCount is box, failures is box, printPassing is boolean)
+{
+    try
+    {
+        const sourcePoints = [
+                vector(0.01, 0.02) * meter,
+                vector(0.05, 0.021) * meter,
+                vector(0.037, -0.014) * meter,
+                vector(-0.008, 0.006) * meter
+            ];
+
+        // EXACT RECOVERY: apply a known rotation and translation, and the fit must undo it with no
+        // residual at all. 37 degrees is deliberately not a special angle.
+        const knownAngle = 37 * degree;
+        const knownTranslation = vector(0.123, -0.045) * meter;
+        var movedPoints = makeArray(size(sourcePoints), sourcePoints[0]);
+        for (var index = 0; index < size(sourcePoints); index += 1)
+        {
+            movedPoints[index] = vector(
+                    cos(knownAngle) * sourcePoints[index][0] - sin(knownAngle) * sourcePoints[index][1],
+                    sin(knownAngle) * sourcePoints[index][0] + cos(knownAngle) * sourcePoints[index][1]) +
+                knownTranslation;
+        }
+        const recovered = rigidRegistration2d(sourcePoints, movedPoints);
+        recordCheck(passCount, failures,
+            quantitiesAgree(recovered.angle, knownAngle, 1e-9 * radian) &&
+            recovered.rootMeanSquareResidual < 1e-12 * meter && recovered.maximumResidual < 1e-12 * meter,
+            "REGISTER: a known rotation and translation are recovered exactly", printPassing);
+
+        var appliesConsistently = true;
+        for (var index = 0; index < size(sourcePoints); index += 1)
+        {
+            if (!quantitiesAgree(norm(applyRigidRegistration2d(recovered, sourcePoints[index]) - movedPoints[index]),
+                    0 * meter, 1e-12 * meter))
+            {
+                appliesConsistently = false;
+            }
+        }
+        recordCheck(passCount, failures, appliesConsistently,
+            "REGISTER: applyRigidRegistration2d reproduces the fit it came from", printPassing);
+
+        // A REFLECTED target must NOT fit well, and the reflected-fit diagnostic must be the one
+        // that reports cleanly — this is the signature of an upstream handedness error, and the
+        // whole reason reflection is excluded from the fit itself.
+        var mirroredTargets = makeArray(size(sourcePoints), sourcePoints[0]);
+        for (var index = 0; index < size(sourcePoints); index += 1)
+        {
+            mirroredTargets[index] = vector(movedPoints[index][0], -movedPoints[index][1]);
+        }
+        const mirroredFit = rigidRegistration2d(sourcePoints, mirroredTargets);
+        recordCheck(passCount, failures,
+            mirroredFit.reflectedFitResidual < 1e-12 * meter &&
+            mirroredFit.rootMeanSquareResidual > 100 * mirroredFit.reflectedFitResidual,
+            "REGISTER: a mirrored target set fits badly and is flagged by reflectedFitResidual", printPassing);
+
+        // NOISE: a known perturbation on one point must show up in the residuals rather than being
+        // absorbed, which is what makes the join mismatch number trustworthy.
+        var perturbedPoints = makeArray(size(movedPoints), movedPoints[0]);
+        for (var index = 0; index < size(movedPoints); index += 1)
+        {
+            perturbedPoints[index] = movedPoints[index];
+        }
+        const perturbation = 0.002 * meter;
+        perturbedPoints[1] = perturbedPoints[1] + vector(perturbation, 0 * meter);
+        const noisyFit = rigidRegistration2d(sourcePoints, perturbedPoints);
+        recordCheck(passCount, failures,
+            noisyFit.maximumResidual > 0.2 * perturbation && noisyFit.maximumResidual < perturbation,
+            "REGISTER: a 2 mm perturbation on one point of four surfaces in the residuals (max " ~
+            toString(noisyFit.maximumResidual / millimeter) ~ " mm)", printPassing);
+
+        // Guards: too few pairs, and a source set with no spread, both determine no rotation.
+        var rejectedSinglePair = false;
+        try silent
+        {
+            rigidRegistration2d([sourcePoints[0]], [movedPoints[0]]);
+        }
+        catch
+        {
+            rejectedSinglePair = true;
+        }
+        recordCheck(passCount, failures, rejectedSinglePair,
+            "REGISTER: a single point pair is rejected, since it leaves the rotation free", printPassing);
+
+        var rejectedCoincidentSource = false;
+        try silent
+        {
+            rigidRegistration2d([sourcePoints[0], sourcePoints[0]], [movedPoints[0], movedPoints[1]]);
+        }
+        catch
+        {
+            rejectedCoincidentSource = true;
+        }
+        recordCheck(passCount, failures, rejectedCoincidentSource,
+            "REGISTER: coincident source points are rejected rather than fitted arbitrarily", printPassing);
+    }
+    catch (error)
+    {
+        recordCheck(passCount, failures, false, "REGISTER: threw an error: " ~ error, printPassing);
     }
 }

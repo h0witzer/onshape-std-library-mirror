@@ -76,12 +76,23 @@ import(path : "onshape/std/nurbsUtils.fs", version : "3044.0");      // removeKn
         the surface evaluator, all of curve-level Layer 3, and the periodic machinery (refine,
         elevate, share, reverse, re-window, two-sided seam alignment, closed-clamped conversion)
         are implemented AND tester-verified passing in Onshape across many live runs.
-      Confirmed live through 2026-08-09, each batch on its first run: the derivative layer
+      Also tester-verified passing in Onshape, each batch on its first run: the derivative layer
         (SURFACE-DERIV), simplification (SIMPLIFY), interpolation (INTERPOLATE), and the ASSEMBLY
         layer (ISOCURVE, CONCAT, LOFT) — isocurve extraction, transposition, curve and surface
         concatenation, targeted seam-knot removal, and lofting, including the unisolvence
         reconstruction anchor and the split -> concatenate -> heal exact round trip. Every entry
         point in this module is now live-verified.
+      NOT YET RUN IN ONSHAPE — all added for the flattening feature (spec section 9.4,
+        docs/specs/ADVANCED_FLATTEN_SPEC.md):
+          DEVELOPMENT: evaluateBSplineSurfaceFundamentalForms, evaluateIsocurveGeodesicCurvature,
+            grevilleAbscissae, parameterAtDirectionArcLengthFraction, developSurfaceIsocurveGrid,
+            metricDistortionBetweenSurfaces, plus
+            interpolateBSplineSurfaceThroughGridAtParameters in the interpolation section.
+          POINT INVERSION: invertBSplineSurfacePoint, invertBSplineSurfacePointWithGridSeed —
+            the half of the derivative layer's stated purpose that had never been written.
+          2D RIGID REGISTRATION: rigidRegistration2d, applyRigidRegistration2d.
+        evaluateBSplineSurfaceCurvature was refactored onto the new forms function without a
+        contract change, so its existing vectors re-verify that refactor.
 
     ADDING A NEW ENTRY POINT — the standing rules, learned the hard way:
       1. Read the spec section it cites first. Do not change an existing function's signature,
@@ -192,6 +203,23 @@ const UNIFORMIZATION_CERTIFICATION_ISOCURVES = 5;
  * more than the correspondence slip and far less than anything that could match across a thin shape.
  */
 const UNIFORMIZATION_CERTIFICATION_SEARCH_WINDOW = 3;
+
+/**
+ * How many Newton steps point inversion may take. Quadratic convergence from a decent seed reaches
+ * double precision in well under ten; the rest of the budget exists for a poor seed, and hitting the
+ * cap is REPORTED rather than thrown, so a caller inverting hundreds of edge samples is not stopped
+ * by one hard one.
+ */
+export const POINT_INVERSION_MAXIMUM_ITERATIONS = 24;
+
+/**
+ * The most seeds a grid-seeded point inversion will try per direction, however many spans the
+ * surface has. See directionSeedParameters for why an uncapped per-span rule becomes quadratic in
+ * the caller's refinement setting, and why capping costs nothing: Newton needs the right basin, not
+ * a good guess. Sixteen per direction is 289 seed evaluations for the pair, which is generous for
+ * any surface smooth enough to be worth inverting against.
+ */
+export const POINT_INVERSION_MAXIMUM_SEEDS_PER_DIRECTION = 16;
 
 /**
  * The algorithm used to build a refinement refinementOperator. BOEHM inserts the requested parameters
@@ -886,9 +914,9 @@ export function refineKnotVector(controlPoints is array, knots is array, degree 
 // they exist per the AGENTS.md manual-math rule because no std function does the job.
 //
 // CURVES: do NOT reach for std evaluateSpline when the curve is (or may be) RATIONAL. The
-// kernel builtin behind it SILENTLY IGNORES WEIGHTS — proven live 2026-08-08, when a rational
-// circle evaluated to its unweighted control polygon's curve exactly (off-circle by ~30% of
-// the radius) and cost two tester runs to a false mismatch. For rational curves, evaluate
+// kernel builtin behind it SILENTLY IGNORES WEIGHTS: a rational circle evaluates to its
+// unweighted control polygon's curve exactly, off-circle by about 30% of the radius, with no
+// error. For rational curves, evaluate
 // through bSplineBasisValues / findEvaluationSpanIndex with homogeneous accumulation (weights
 // times basis, divide at the end) — tweenCurves' evaluateNormalizedSplinePoint and the
 // tester's evaluateModuleBasisCurvePoint are the reference implementations. std evaluateSpline
@@ -1320,6 +1348,67 @@ export function evaluateBSplineSurfaceNormal(surface is map, uParameter is numbe
 }
 
 /**
+ * The first and second fundamental forms at a parameter, plus the frame they are expressed in.
+ *
+ * Returns { firstFormE, firstFormF, firstFormG (lengths squared), secondFormL, secondFormM,
+ * secondFormN (lengths, the normal being unitless), normal, uTangent, vTangent, crossProduct }.
+ *
+ * This is the shared root of every metric question the module answers — curvature below, geodesic
+ * curvature beside it, and the DEVELOPMENT section's isometry test. Split out rather than left
+ * inlined in evaluateBSplineSurfaceCurvature because the first form alone IS the surface's
+ * intrinsic metric: flattening cares about E, F, G and not at all about L, M, N, and asking for
+ * curvature to get them would compute the second form and the principal curvature radical for
+ * nothing.
+ */
+export function evaluateBSplineSurfaceFundamentalForms(surface is map, uParameter is number, vParameter is number) returns map
+{
+    return fundamentalFormsFromDerivatives(evaluateBSplineSurfaceDerivatives(surface, uParameter, vParameter, 2, 2),
+        uParameter, vParameter);
+}
+
+/** The forms from an ALREADY COMPUTED (2, 2) derivative rectangle — the entry point for callers
+    that need the derivatives themselves as well, so the rectangle is computed once rather than
+    once per question asked about it. */
+function fundamentalFormsFromDerivatives(derivatives is array, uParameter is number, vParameter is number) returns map
+{
+    const uTangent = derivatives[1][0];
+    const vTangent = derivatives[0][1];
+    const crossProduct = cross(uTangent, vTangent);
+    verifyNonDegenerateTangents(uTangent, vTangent, crossProduct, uParameter, vParameter);
+    const normal = normalize(crossProduct);
+    return {
+            "firstFormE" : dot(uTangent, uTangent),
+            "firstFormF" : dot(uTangent, vTangent),
+            "firstFormG" : dot(vTangent, vTangent),
+            "secondFormL" : dot(derivatives[2][0], normal),
+            "secondFormM" : dot(derivatives[1][1], normal),
+            "secondFormN" : dot(derivatives[0][2], normal),
+            "normal" : normal,
+            "uTangent" : uTangent,
+            "vTangent" : vTangent,
+            "crossProduct" : crossProduct
+        };
+}
+
+/**
+ * The angle from the U isoparametric direction to the V isoparametric direction, measured
+ * counter-clockwise about the surface normal — so it always lies strictly between 0 and pi, and
+ * equals pi/2 exactly where the parameterization is orthogonal.
+ *
+ * From |Su x Sv| and Su.Sv rather than from sqrt(EG - F^2): the two are equal by Lagrange's
+ * identity, but EG - F^2 is a DIFFERENCE OF NEARLY EQUAL NUMBERS wherever the parameterization is
+ * skewed, which is exactly where this angle matters most. The cross product loses nothing.
+ *
+ * Both arguments are divided by E before atan2 so they reach it as plain numbers. That is not
+ * cosmetic: atan2's ValueWithUnits overload has a `y.units == x.units` precondition, and scaling
+ * both arguments by the same positive quantity leaves the angle untouched.
+ */
+function isoparametricAngle(forms is map) returns ValueWithUnits
+{
+    return atan2(norm(forms.crossProduct) / forms.firstFormE, forms.firstFormF / forms.firstFormE);
+}
+
+/**
  * Principal, Gaussian and mean curvature at a parameter, from the first and second fundamental
  * forms. What spec section 9.1.1's SEEDING consumes: it sizes the first refinement level from
  * the target's minimum curvature radius, since a span of arc length s deviates from the surface
@@ -1334,19 +1423,14 @@ export function evaluateBSplineSurfaceNormal(surface is map, uParameter is numbe
 export function evaluateBSplineSurfaceCurvature(surface is map, uParameter is number, vParameter is number) returns map
 {
     const derivatives = evaluateBSplineSurfaceDerivatives(surface, uParameter, vParameter, 2, 2);
-    const uTangent = derivatives[1][0];
-    const vTangent = derivatives[0][1];
-    const crossProduct = cross(uTangent, vTangent);
-    verifyNonDegenerateTangents(uTangent, vTangent, crossProduct, uParameter, vParameter);
-    const normal = normalize(crossProduct);
-
-    // First fundamental form (lengths squared) and second (lengths, the normal being unitless).
-    const formE = dot(uTangent, uTangent);
-    const formF = dot(uTangent, vTangent);
-    const formG = dot(vTangent, vTangent);
-    const formL = dot(derivatives[2][0], normal);
-    const formM = dot(derivatives[1][1], normal);
-    const formN = dot(derivatives[0][2], normal);
+    const forms = fundamentalFormsFromDerivatives(derivatives, uParameter, vParameter);
+    const normal = forms.normal;
+    const formE = forms.firstFormE;
+    const formF = forms.firstFormF;
+    const formG = forms.firstFormG;
+    const formL = forms.secondFormL;
+    const formM = forms.secondFormM;
+    const formN = forms.secondFormN;
 
     const discriminant = formE * formG - formF * formF; // == squaredNorm(crossProduct), by Lagrange
     const gaussianCurvature = (formL * formN - formM * formM) / discriminant;
@@ -1371,6 +1455,48 @@ export function evaluateBSplineSurfaceCurvature(surface is map, uParameter is nu
             "gaussianCurvature" : gaussianCurvature,
             "meanCurvature" : meanCurvature,
             "minimumRadius" : largestMagnitudePerMeter == 0 ? undefined : 1 / largestMagnitude
+        };
+}
+
+/**
+ * GEODESIC curvature of an isoparametric curve — how fast that curve turns WITHIN the surface,
+ * with the component of its turning that merely follows the surface out of the plane removed.
+ *
+ * This is the one quantity a development has to preserve, and the reason is Gauss's theorema
+ * egregium restated for curves: an isometry cannot see the ambient space, so it cannot change how
+ * a curve turns relative to the surface it lies in. Unrolling a cylinder therefore sends its
+ * circular cross-section — geodesic curvature zero, because the circle is a geodesic of the
+ * cylinder even though it is emphatically curved in space — to a straight line, and sends a cone's
+ * parallel circle at slant distance L to a planar arc of radius exactly L. Integrating this
+ * quantity is what the DEVELOPMENT section below does.
+ *
+ * For a curve c on a surface with unit normal n, k_g = ((c' x c'') . n) / |c'|^3. Signed: positive
+ * means turning counter-clockwise as seen from the +n side, so the sign convention is inherited
+ * from n = normalize(Su x Sv) and flips with the direction of travel or with the normal.
+ *
+ * Everything comes out of ONE (2, 2) derivative rectangle. Nothing here needs Christoffel symbols,
+ * a metric derivative, or a finite difference — a route that would have needed third-order data
+ * for the same answer.
+ *
+ * @param isUIsocurve {boolean} : true to measure the curve traced by varying U at fixed V.
+ * @returns {map} : {
+ *      geodesicCurvature : ValueWithUnits, per length, signed;
+ *      normalCurvature : ValueWithUnits, per length — the discarded out-of-surface part, returned
+ *          because a caller screening for developability wants both;
+ *      speed : ValueWithUnits, length per unit parameter, always positive }
+ */
+export function evaluateIsocurveGeodesicCurvature(surface is map, uParameter is number, vParameter is number,
+    isUIsocurve is boolean) returns map
+{
+    const derivatives = evaluateBSplineSurfaceDerivatives(surface, uParameter, vParameter, 2, 2);
+    const forms = fundamentalFormsFromDerivatives(derivatives, uParameter, vParameter);
+    const firstDerivative = isUIsocurve ? derivatives[1][0] : derivatives[0][1];
+    const secondDerivative = isUIsocurve ? derivatives[2][0] : derivatives[0][2];
+    const speed = norm(firstDerivative);
+    return {
+            "geodesicCurvature" : dot(cross(firstDerivative, secondDerivative), forms.normal) / (speed * speed * speed),
+            "normalCurvature" : dot(secondDerivative, forms.normal) / (speed * speed),
+            "speed" : speed
         };
 }
 
@@ -1890,9 +2016,9 @@ function verifyGenuinePeriodicPadding(knots is array, degree is number, n is num
  * the wrap relation still holds and evaluation is unaffected, but every consumer that compares
  * knot STRUCTURE (directionSharingPlan's run merge, seamKnotMultiplicity, clamped emission)
  * assumes the whole run sits contiguously at the domain start. Two spellings of one structure
- * is exactly how a reversed revolve direction became unshareable with its unreversed partner:
- * the run merge saw phantom extra knots at the seam's far image and demanded insertions above
- * the multiplicity cap (live cone-to-cylinder failure, 2026-08-08). REVERSAL is the operation
+ * make a reversed revolve direction unshareable with its unreversed partner: the run merge sees
+ * phantom extra knots at the seam's far image and demands insertions above the multiplicity
+ * cap, which is how a cone-to-cylinder share fails. REVERSAL is the operation
  * that manufactures the split — reflecting [seam x m, interior...] puts m - 1 seam images at
  * the far end whenever m > 1 — while conversion from closed-clamped never does.
  */
@@ -2496,11 +2622,10 @@ export function normalizeSplineDefinition(spline is map) returns map
     //  2. Fundamental-only form (n points, n + 2*degree + 1 knots): overlap tail appended,
     //     padding rebuilt — unambiguous, since there are no overlap points to disagree with.
     //  3. CLOSED CLAMPED form — what evApproximateBSplineSurface actually returns for a
-    //     revolve's periodic direction, CONFIRMED by a full raw control-grid dump (2026-08-08):
+    //     revolve's periodic direction, as a full raw control-grid dump shows:
     //     ordinary clamped knots, and the LAST control point coincides with the FIRST. One
-    //     coincident point — NOT a degree-wide overlap; an earlier comment here claimed
-    //     otherwise from partial data (only row 0 of the raw grid was ever dumped), and the
-    //     fixture built on that claim was fiction. The full circle arrives as two rational
+    //     coincident point — NOT a degree-wide overlap; a dump of row 0 alone cannot tell the
+    //     two apart, so check every row. The full circle arrives as two rational
     //     cubic Bezier arcs [P0, (r,2r), (-r,2r), (-r,0), (-r,-2r), (r,-2r), P0], weights
     //     [1, 1/3, 1/3, 1, 1/3, 1/3, 1], knots [0 x4, .5 x3, 1 x4], with isPeriodic as
     //     metadata for "this closure is smooth" (here C1: seam tangents (0,2r) on both sides
@@ -2858,9 +2983,9 @@ function insertionsFromMergedRuns(runs is array, merged is map) returns array
  * changes nothing geometrically. Only then are the fundamental knot positions merged and
  * inserted, in that same shared normalized domain, so the two outputs land on a LITERALLY
  * identical knot vector - matching the non-periodic sibling branch's postcondition exactly,
- * not just a proportional one. (An earlier version merged in normalized space but then mapped
- * insertions back to each curve's own original absolute domain/period, which never produced
- * matching arrays for two curves with different periods.)
+ * not just a proportional one. (Mapping insertions back to each curve's own absolute
+ * domain/period instead would not produce matching arrays for two curves with different
+ * periods.)
  */
 function makePeriodicSplinesShareKnotVector(splineA is map, splineB is map) returns map
 {
@@ -4106,12 +4231,38 @@ function averagedInterpolationKnots(parameters is array, degree is number) retur
 }
 
 /**
- * The INVERSE of the interpolation matrix, as plain rows, plus the knots it belongs to.
+ * The BANDED LU FACTORIZATION of the interpolation matrix, plus the knots it belongs to.
  *
  * Built once and applied to many point arrays — the whole reason the surface case is affordable.
- * Row k of the forward matrix holds the degree+1 nonzero basis values at parameter k; inverting it
- * turns "these control points give those data points" into "those data points require these control
- * points", which is the direction we actually need.
+ * Row k of the forward matrix holds the degree+1 nonzero basis values at parameter k, and the
+ * factorization turns "these control points give those data points" into "those data points require
+ * these control points", which is the direction we actually need.
+ *
+ * WHY A FACTORIZATION AND NOT AN INVERSE, which is what this used to hold. The interpolation matrix
+ * is BANDED — row k has exactly degree+1 nonzero entries, and Schoenberg-Whitney (which any
+ * nonsingular interpolation problem satisfies, and which averagedInterpolationKnots exists to
+ * guarantee) pins them to columns [k - degree, k + degree]. Its INVERSE is dense. So forming the
+ * inverse throws the structure away twice over: the inversion is O(n^3), and then every application
+ * is a dense n x n multiply, O(n^2) per point array and O(n^3) across a surface's n rows.
+ *
+ * That is affordable at the dozen control points a hand-built fixture has and fatal at the hundreds a
+ * refined flattening fit asks for — it is the same O(n^3) wall that
+ * PERIODIC_SIMPLIFICATION_MAX_CONTROL_POINTS was capped to avoid, reached from the other side, and it
+ * was measured as Onshape's runaway-loop guard tripping rather than as slowness.
+ *
+ * Banded LU keeps the structure: factoring costs O(n * degree^2), each solve O(n * degree), so a
+ * whole surface goes from O(n^3) to O(n^2 * degree). At degree 3 and n = 400 that is roughly four
+ * hundred thousand operations against sixty-four million.
+ *
+ * NO PIVOTING, and that is not a shortcut. Piegl & Tiller's point about averaged knots is that they
+ * make the matrix TOTALLY POSITIVE, which is exactly the condition under which Gaussian elimination
+ * without pivoting is stable — and pivoting is what would destroy the band by introducing fill-in
+ * outside it. A zero pivot therefore means the system really is singular, and it is reported as
+ * that rather than worked around.
+ *
+ * The band is stored per row as a window of 2*degree+1 entries centred on the diagonal, indexed
+ * `luRows[k][column - k + degree]`. L's entries occupy the window below the diagonal, U's on and
+ * above it; neither can leave the window, so there is no fill-in to allocate for.
  */
 function interpolationOperator(parameters is array, knots is array, degree is number) returns map
 {
@@ -4126,36 +4277,100 @@ function interpolationOperator(parameters is array, knots is array, degree is nu
         }
     }
 
-    var forwardRows = makeArray(count, 0);
+    const windowWidth = 2 * degree + 1;
+    var luRows = makeArray(count, 0);
     for (var k = 0; k < count; k += 1)
     {
-        var row = makeArray(count, 0);
+        var window = makeArray(windowWidth, 0);
         const spanIndex = findEvaluationSpanIndex(knots, degree, parameters[k]);
         const basisValues = bSplineBasisValues(knots, degree, spanIndex, parameters[k]);
+        const firstColumn = spanIndex - degree;
         for (var i = 0; i <= degree; i += 1)
         {
-            row[spanIndex - degree + i] = basisValues[i];
+            const column = firstColumn + i;
+            const windowIndex = column - k + degree;
+            if (windowIndex < 0 || windowIndex >= windowWidth)
+            {
+                // Basis function `column` is nonzero at parameter k but sits further than `degree`
+                // from it, so the Schoenberg-Whitney condition fails and the matrix is singular.
+                // Caught here rather than as a zero pivot below, because the cause is nameable.
+                throw "splineRefinementUtils: interpolation parameter " ~ k ~ " (" ~ parameters[k] ~
+                    ") lies outside the support of its own basis function, so the interpolation system is " ~
+                    "singular. The parameters and the knot vector do not correspond - use " ~
+                    "averagedInterpolationKnots, or Greville abscissae of the knots being fitted.";
+            }
+            window[windowIndex] = basisValues[i];
         }
-        forwardRows[k] = row;
+        luRows[k] = window;
     }
 
-    return { "inverseRows" : inverse(matrix(forwardRows)), "knots" : knots, "degree" : degree, "count" : count };
+    // Doolittle elimination, in place, touching only the band. Row k reads rows k - degree .. k - 1,
+    // which is the whole reason the cost is linear in `count`.
+    for (var k = 0; k < count; k += 1)
+    {
+        const lowestColumn = max(0, k - degree);
+        const highestColumn = min(count - 1, k + degree);
+        for (var column = lowestColumn; column < k; column += 1)
+        {
+            var total = luRows[k][column - k + degree];
+            for (var inner = max(lowestColumn, column - degree); inner < column; inner += 1)
+            {
+                total -= luRows[k][inner - k + degree] * luRows[inner][column - inner + degree];
+            }
+            luRows[k][column - k + degree] = total / luRows[column][degree];
+        }
+        for (var column = k; column <= highestColumn; column += 1)
+        {
+            var total = luRows[k][column - k + degree];
+            for (var inner = max(0, column - degree); inner < k; inner += 1)
+            {
+                total -= luRows[k][inner - k + degree] * luRows[inner][column - inner + degree];
+            }
+            luRows[k][column - k + degree] = total;
+        }
+        if (abs(luRows[k][degree]) <= 1e-14)
+        {
+            throw "splineRefinementUtils: the interpolation system is singular at row " ~ k ~
+                " (zero pivot). The parameters and knots do not satisfy Schoenberg-Whitney, so no spline over " ~
+                "these knots passes through these data points.";
+        }
+    }
+
+    return { "luRows" : luRows, "knots" : knots, "degree" : degree, "count" : count };
 }
 
-/** Apply an interpolation operator: control points = inverse(N) * data points. Works on any
-    addable/scalable point type, so length vectors of any dimension ride through unchanged. */
+/** Apply an interpolation operator by banded forward and back substitution: control points = the
+    solution of N * controlPoints = points. Works on any addable/scalable point type, so length
+    vectors of any dimension ride through unchanged. O(count * degree) per call. */
 function applyInterpolationOperator(interpolationOp is map, points is array) returns array
 {
     const count = interpolationOp.count;
-    var controlPoints = makeArray(count, 0 * points[0]);
-    for (var i = 0; i < count; i += 1)
+    const degree = interpolationOp.degree;
+    const luRows = interpolationOp.luRows;
+    const zeroPoint = 0 * points[0];
+
+    // Forward substitution through L, which is unit lower triangular, so no division here.
+    var intermediate = makeArray(count, zeroPoint);
+    for (var k = 0; k < count; k += 1)
     {
-        var accumulated = 0 * points[0];
-        for (var k = 0; k < count; k += 1)
+        var accumulated = points[k];
+        for (var column = max(0, k - degree); column < k; column += 1)
         {
-            accumulated = accumulated + interpolationOp.inverseRows[i][k] * points[k];
+            accumulated = accumulated - luRows[k][column - k + degree] * intermediate[column];
         }
-        controlPoints[i] = accumulated;
+        intermediate[k] = accumulated;
+    }
+
+    // Back substitution through U.
+    var controlPoints = makeArray(count, zeroPoint);
+    for (var k = count - 1; k >= 0; k -= 1)
+    {
+        var accumulated = intermediate[k];
+        for (var column = k + 1; column <= min(count - 1, k + degree); column += 1)
+        {
+            accumulated = accumulated - luRows[k][column - k + degree] * controlPoints[column];
+        }
+        controlPoints[k] = accumulated / luRows[k][degree];
     }
     return controlPoints;
 }
@@ -4284,6 +4499,90 @@ export function interpolateBSplineSurfaceThroughGrid(grid is array, uDegree is n
         };
 }
 
+/**
+ * The tensor-product surface through a grid, at PRESCRIBED parameters over PRESCRIBED knots — the
+ * overload interpolateBSplineCurveThroughPoints already has, lifted to the surface.
+ *
+ * WHY THIS EXISTS RATHER THAN A CALL TO THE FUNCTION ABOVE, which is the whole point: A9.4 derives
+ * its parameters by chord length and its knots by averaging them. That is the right default for
+ * data with no parameterization of its own, and it is exactly wrong for the flattening pipeline,
+ * where the fitted flat surface must land on THE SOURCE'S parameterization — because the trim
+ * loops that will cut it out are 2D curves in that parameterization, and they are transferred
+ * verbatim. A9.4's knots would carry the same shape under a different parameterization, the loops
+ * would still be accepted, and the holes would come out in the wrong places. Silently.
+ *
+ * Nonsingularity is the caller's to arrange and is arranged by construction in the intended use:
+ * parameters at the Greville abscissae of the knots being fitted satisfy Schoenberg-Whitney, and
+ * the operator's own strictly-increasing check catches the rest.
+ *
+ * Sampling a surface at its own Greville abscissae and passing the result back here with its own
+ * knots reproduces its control points exactly, which is the tester's anchor for this function.
+ *
+ * @param grid {array} : grid[uIndex][vIndex], any addable/scalable point type
+ * @returns {map} : a non-rational surface definition over exactly `uKnots` and `vKnots`
+ */
+export function interpolateBSplineSurfaceThroughGridAtParameters(grid is array, uDegree is number, vDegree is number,
+    uParameters is array, vParameters is array, uKnots is array, vKnots is array) returns map
+{
+    const rowCount = size(grid);
+    const columnCount = size(grid[0]);
+    if (size(uParameters) != rowCount || size(vParameters) != columnCount)
+    {
+        throw "splineRefinementUtils: a " ~ rowCount ~ " by " ~ columnCount ~ " grid needs " ~ rowCount ~
+            " U parameters and " ~ columnCount ~ " V parameters; got " ~ size(uParameters) ~ " and " ~
+            size(vParameters) ~ ".";
+    }
+    if (size(uKnots) != rowCount + uDegree + 1 || size(vKnots) != columnCount + vDegree + 1)
+    {
+        throw "splineRefinementUtils: interpolating a " ~ rowCount ~ " by " ~ columnCount ~ " grid at degrees (" ~
+            uDegree ~ ", " ~ vDegree ~ ") needs knot vectors of size " ~ (rowCount + uDegree + 1) ~ " and " ~
+            (columnCount + vDegree + 1) ~ "; got " ~ size(uKnots) ~ " and " ~ size(vKnots) ~ ". The fitted surface " ~
+            "has exactly one control point per data point, so the counts are not negotiable.";
+    }
+
+    const uOperator = interpolationOperator(uParameters, uKnots, uDegree);
+    const vOperator = interpolationOperator(vParameters, vKnots, vDegree);
+
+    // Stage 1 — down every column, in u. Same separable structure as A9.4 above; only the
+    // parameters and knots differ, and they are the caller's.
+    var intermediate = makeArray(rowCount, 0);
+    for (var rowIndex = 0; rowIndex < rowCount; rowIndex += 1)
+    {
+        intermediate[rowIndex] = makeArray(columnCount, grid[0][0]);
+    }
+    for (var columnIndex = 0; columnIndex < columnCount; columnIndex += 1)
+    {
+        var column = makeArray(rowCount, grid[0][0]);
+        for (var rowIndex = 0; rowIndex < rowCount; rowIndex += 1)
+        {
+            column[rowIndex] = grid[rowIndex][columnIndex];
+        }
+        const interpolatedColumn = applyInterpolationOperator(uOperator, column);
+        for (var rowIndex = 0; rowIndex < rowCount; rowIndex += 1)
+        {
+            intermediate[rowIndex][columnIndex] = interpolatedColumn[rowIndex];
+        }
+    }
+
+    // Stage 2 — across every row of stage 1's coefficients, in v.
+    var controlPoints = makeArray(rowCount, 0);
+    for (var rowIndex = 0; rowIndex < rowCount; rowIndex += 1)
+    {
+        controlPoints[rowIndex] = applyInterpolationOperator(vOperator, intermediate[rowIndex]);
+    }
+
+    return {
+            "uDegree" : uDegree,
+            "vDegree" : vDegree,
+            "isRational" : false,
+            "isUPeriodic" : false,
+            "isVPeriodic" : false,
+            "controlPoints" : controlPoints,
+            "uKnots" : knotArray(uKnots),
+            "vKnots" : knotArray(vKnots)
+        };
+}
+
 // ============================================================================================
 // Layer 3 — ARC-LENGTH REPARAMETERIZATION. Where to PUT a knot, and how long a piece's parameter
 // domain should be.
@@ -4294,7 +4593,7 @@ export function interpolateBSplineSurfaceThroughGrid(grid is array, uDegree is n
 // from sampling which determines geometry, and it is why quadrature is allowed in this section
 // and nowhere else.
 //
-// WHY IT IS NEEDED (both found live 2026-08-09): parameter width is not arc length.
+// WHY IT IS NEEDED: parameter width is not arc length.
 //   - A rational circle's Bezier-arc parameterization has strongly varying speed, so splitting
 //     the widest span BY PARAMETER piles control points onto one side of a cylinder instead of
 //     spreading them around it.
@@ -4837,9 +5136,9 @@ export function approximateDirectionArcLength(surface is map, isUDirection is bo
 
 // ============================================================================================
 // Layer 3 — ASSEMBLY: exact isocurve extraction, transposition, concatenation, targeted knot
-// removal, and lofting. Built 2026-08-09 as the foundation of the multi-face merge
-// (EDIT_SURFACE_SPEC section 5A) after the projection-and-raycast approach failed structurally —
-// its coverage precondition (the selection's projected outline must BE a rectangle) is
+// removal, and lofting. The foundation of the multi-face merge (EDIT_SURFACE_SPEC section 5A).
+// The merge assembles exact definitions instead of projecting and raycasting, because a
+// projection's coverage precondition (the selection's projected outline must BE a rectangle) is
 // unsatisfiable for almost any real selection, a single circular face included.
 //
 // The principle these share: the faces being merged already ARE B-splines with exactly known
@@ -5302,8 +5601,11 @@ export function concatenateBSplineSurfaces(surfaces is array, isUDirection is bo
  * Remove `timesToRemove` instances of the knot at `parameter` from a curve, measuring the price.
  * This is the SMOOTHING primitive for concatenated chains: a seam sits at multiplicity == degree
  * (C0); each removal raises the continuity there by one order and moves the curve by an amount
- * this function measures and returns as `deviation`. Removing a knot that is exactly removable —
- * a seam between pieces of the same underlying curve — costs exactly zero.
+ * this function bounds. `deviation` is the sum of the removals' bounds, which bounds the total move,
+ * since each removal is measured against the curve the previous one left. Removing a knot that is
+ * exactly removable — a seam between pieces of the same underlying curve — costs exactly zero.
+ *
+ * Throws when a removal would leave a weight at or below zero: the result would not be a curve.
  */
 export function removeSplineKnot(spline is map, parameter is number, timesToRemove is number) returns map
 {
@@ -5316,23 +5618,28 @@ export function removeSplineKnot(spline is map, parameter is number, timesToRemo
 
     var points = combinePointsAndWeights(normalized.controlPoints, normalized.weights);
     var workingKnots = normalized.knots;
-    var worstDeviation = 0 * meter;
+    var totalDeviation = 0 * meter;
     for (var removalIndex = 0; removalIndex < timesToRemove; removalIndex += 1)
     {
         const candidate = findRemovalCandidateAt(workingKnots, normalized.degree, parameter,
                 timesToRemove - removalIndex);
         const removed = removeKnotFromPointArrays([points], workingKnots, normalized.degree,
-                candidate.index, candidate.multiplicity);
+                candidate.index, candidate.multiplicity, 0, 0);
+        if (!removed.weightsPositive)
+        {
+            throw "splineRefinementUtils: removing the knot at " ~ parameter ~ " would leave a control point with a " ~
+                "weight of zero or below, which is not a valid curve - this seam cannot be smoothed by knot removal.";
+        }
         points = removed.pointArrays[0];
         workingKnots = removed.knots;
-        worstDeviation = max(worstDeviation, removed.deviation);
+        totalDeviation += removed.deviation;
     }
 
     const separated = separatePointsAndWeights(points);
     normalized.controlPoints = separated.points;
     normalized.weights = separated.weights;
     normalized.knots = knotArray(workingKnots);
-    normalized.deviation = worstDeviation;
+    normalized.deviation = totalDeviation;
     return normalized;
 }
 
@@ -5340,7 +5647,8 @@ export function removeSplineKnot(spline is map, parameter is number, timesToRemo
  * The surface form: remove `timesToRemove` instances of the knot LINE at `parameter` in the given
  * direction, deciding each removal across the whole line at once (the same whole-line rule as
  * simplification, for the same reason — rows that disagree about their knots are not a surface).
- * The seam-smoothing step of the multi-face merge.
+ * The seam-smoothing step of the multi-face merge. `deviation` is the sum of the removals' bounds, as
+ * in removeSplineKnot, and a removal that would leave a weight at or below zero throws.
  */
 export function removeSurfaceKnotLine(surface is map, isUDirection is boolean, parameter is number, timesToRemove is number) returns map
 {
@@ -5358,23 +5666,30 @@ export function removeSurfaceKnotLine(surface is map, isUDirection is boolean, p
 
     var homogeneousGrid = combineSurfaceControlPointsAndWeights(normalized.controlPoints, normalized.weights);
     var workingKnots = normalized.vKnots;
-    var worstDeviation = 0 * meter;
+    const crossWrapCount = directionWrapCount(normalized.isUPeriodic == true, size(homogeneousGrid), normalized.uDegree);
+    var totalDeviation = 0 * meter;
     for (var removalIndex = 0; removalIndex < timesToRemove; removalIndex += 1)
     {
         const candidate = findRemovalCandidateAt(workingKnots, normalized.vDegree, parameter,
                 timesToRemove - removalIndex);
         const removed = removeKnotFromPointArrays(homogeneousGrid, workingKnots, normalized.vDegree,
-                candidate.index, candidate.multiplicity);
+                candidate.index, candidate.multiplicity, normalized.uDegree, crossWrapCount);
+        if (!removed.weightsPositive)
+        {
+            throw "splineRefinementUtils: removing the knot line at " ~ parameter ~ " would leave a control point " ~
+                "with a weight of zero or below, which is not a valid surface - this seam cannot be smoothed by " ~
+                "knot removal.";
+        }
         homogeneousGrid = removed.pointArrays;
         workingKnots = removed.knots;
-        worstDeviation = max(worstDeviation, removed.deviation);
+        totalDeviation += removed.deviation;
     }
 
     const separated = separateSurfaceControlPointsAndWeights(homogeneousGrid);
     normalized.controlPoints = separated.points;
     normalized.weights = separated.weights;
     normalized.vKnots = knotArray(workingKnots);
-    normalized.deviation = worstDeviation;
+    normalized.deviation = totalDeviation;
     return normalized;
 }
 
@@ -5582,35 +5897,209 @@ function loftCore(sectionCurves is array, loftDegree is number, stationParameter
 // ============================================================================================
 
 /**
- * Geometric distance between two homogeneous control points, in length units.
- *
- * Not the 4D norm: a homogeneous point is (w*x, w*y, w*z, w), mixing lengths with a unitless
- * weight, so its norm is not a length and not a meaningful error. separatePointsAndWeights divides
- * the weight back out, which gives the actual displacement of the control point being compared.
+ * A weight change smaller than this fraction of the weight itself is the rounding of an unchanged
+ * weight: it can move the surface by at most that fraction of the net's own size, far below any length
+ * this module reports, so it contributes no weight term.
  */
-function homogeneousPointDeviation(pointA is Vector, pointB is Vector) returns ValueWithUnits
+const NEGLIGIBLE_RELATIVE_WEIGHT_CHANGE = 1e-12;
+
+/**
+ * An upper bound on how far a curve or surface moves when its homogeneous control net changes from
+ * `originalGrid` to `changedGrid` over the SAME knot vectors. Both are indexed [acrossIndex][alongIndex]
+ * and hold homogeneous points (w*x, w*y, w*z, w); a curve is a grid of one line.
+ *
+ * THE BOUND. With h = (w P, w) per index, the moved surface differs from the original by
+ *     S'(t) - S(t) = sum N(t) (w' (P' - P) - (w' - w) (S(t) - P)) / sum N(t) w'.
+ * Wherever index i's basis function is active, S(t) lies in the convex hull of the original control
+ * points within `acrossReach` and `alongReach` of i (the indices whose basis functions overlap it),
+ * so each term is at most w'_i |P'_i - P_i| + |w'_i - w_i| * reach_i, where reach_i is the farthest of
+ * those neighbours from P_i. Partition of unity bounds the numerator by the largest term, and the
+ * denominator is at least the smallest new weight. The convex hull step needs the ORIGINAL weights
+ * positive, which every net the kernel produces satisfies.
+ *
+ * THE WEIGHT TERM IS WHAT MAKES THIS A BOUND ON A RATIONAL NET. Comparing de-weighted positions alone
+ * calls a change free whenever P' == P while w' != w, and that is exactly what removing a circular
+ * arc's joint knot does: the surviving control point keeps its position, loses its weight, and the
+ * arc stops being an arc. For a non-rational net every weight is 1, the weight term vanishes, and the
+ * bound is the largest control point displacement.
+ *
+ * `acrossWrapCount` and `alongWrapCount` are a periodic direction's fundamental point count, so that a
+ * neighbour index wraps modulo it; 0 marks a clamped direction, whose neighbours stop at the ends.
+ *
+ * @returns {map} : {
+ *      @field weightsPositive {boolean} : false when a new weight is zero or negative - the changed net
+ *              is then not a valid NURBS, and no other field is present
+ *      @field bound {ValueWithUnits} : the sup bound over the whole domain
+ *      @field acrossProfile {array} : per across-index, the largest contribution to the bound from that line
+ *      @field alongProfile {array} : per along-index, likewise
+ *      @field peakAcrossIndex {number} : the across-index of the largest contribution
+ *      @field peakAlongIndex {number} : the along-index of the largest contribution
+ * }
+ */
+function homogeneousNetChangeBound(originalGrid is array, changedGrid is array, acrossReach is number,
+    acrossWrapCount is number, alongReach is number, alongWrapCount is number) returns map
 {
-    const separated = separatePointsAndWeights([pointA, pointB]);
-    return norm(separated.points[0] - separated.points[1]);
+    const acrossCount = size(originalGrid);
+    const alongCount = size(originalGrid[0]);
+    var smallestNewWeight = inf;
+    var acrossProfile = makeArray(acrossCount, 0 * meter);
+    var alongProfile = makeArray(alongCount, 0 * meter);
+    var worstTerm = 0 * meter;
+    var peakAcrossIndex = 0;
+    var peakAlongIndex = 0;
+
+    for (var acrossIndex = 0; acrossIndex < acrossCount; acrossIndex += 1)
+    {
+        for (var alongIndex = 0; alongIndex < alongCount; alongIndex += 1)
+        {
+            const newPoint = changedGrid[acrossIndex][alongIndex];
+            const newWeight = newPoint[3];
+            if (newWeight <= 0)
+            {
+                return { "weightsPositive" : false };
+            }
+            smallestNewWeight = min(smallestNewWeight, newWeight);
+
+            const oldPoint = originalGrid[acrossIndex][alongIndex];
+            if (newPoint == oldPoint)
+            {
+                continue;
+            }
+            const oldWeight = oldPoint[3];
+            const oldPosition = subArray(oldPoint, 0, 3) / oldWeight;
+            var term = newWeight * norm(subArray(newPoint, 0, 3) / newWeight - oldPosition);
+            const weightChange = abs(newWeight - oldWeight);
+            if (weightChange > NEGLIGIBLE_RELATIVE_WEIGHT_CHANGE * oldWeight)
+            {
+                term += weightChange * neighbourhoodReach(originalGrid, acrossIndex, acrossReach, acrossWrapCount,
+                    alongIndex, alongReach, alongWrapCount, oldPosition);
+            }
+
+            acrossProfile[acrossIndex] = max(acrossProfile[acrossIndex], term);
+            alongProfile[alongIndex] = max(alongProfile[alongIndex], term);
+            if (term > worstTerm)
+            {
+                worstTerm = term;
+                peakAcrossIndex = acrossIndex;
+                peakAlongIndex = alongIndex;
+            }
+        }
+    }
+
+    for (var acrossIndex = 0; acrossIndex < acrossCount; acrossIndex += 1)
+    {
+        acrossProfile[acrossIndex] = acrossProfile[acrossIndex] / smallestNewWeight;
+    }
+    for (var alongIndex = 0; alongIndex < alongCount; alongIndex += 1)
+    {
+        alongProfile[alongIndex] = alongProfile[alongIndex] / smallestNewWeight;
+    }
+    return {
+            "weightsPositive" : true,
+            "bound" : worstTerm / smallestNewWeight,
+            "acrossProfile" : acrossProfile,
+            "alongProfile" : alongProfile,
+            "peakAcrossIndex" : peakAcrossIndex,
+            "peakAlongIndex" : peakAlongIndex
+        };
+}
+
+/**
+ * The farthest original control point, de-weighted, within `acrossReach` and `alongReach` index steps of
+ * [acrossIndex][alongIndex], measured from `centre` - the radius of the convex hull that holds the
+ * surface wherever that index's basis function is active. A periodic direction wraps; a clamped one
+ * stops at its ends.
+ */
+function neighbourhoodReach(grid is array, acrossIndex is number, acrossReach is number, acrossWrapCount is number,
+    alongIndex is number, alongReach is number, alongWrapCount is number, centre is Vector) returns ValueWithUnits
+{
+    var farthest = 0 * meter;
+    for (var acrossOffset = -acrossReach; acrossOffset <= acrossReach; acrossOffset += 1)
+    {
+        const neighbourAcross = neighbourIndex(acrossIndex + acrossOffset, size(grid), acrossWrapCount);
+        if (neighbourAcross == undefined)
+        {
+            continue;
+        }
+        for (var alongOffset = -alongReach; alongOffset <= alongReach; alongOffset += 1)
+        {
+            const neighbourAlong = neighbourIndex(alongIndex + alongOffset, size(grid[0]), alongWrapCount);
+            if (neighbourAlong == undefined)
+            {
+                continue;
+            }
+            const neighbour = grid[neighbourAcross][neighbourAlong];
+            farthest = max(farthest, norm(subArray(neighbour, 0, 3) / neighbour[3] - centre));
+        }
+    }
+    return farthest;
+}
+
+/** An index moved by an offset: wrapped modulo `wrapCount` in a periodic direction, or undefined past
+    either end of a clamped one (`wrapCount` 0). */
+function neighbourIndex(index is number, count is number, wrapCount is number)
+{
+    if (wrapCount > 0)
+    {
+        return ((index % wrapCount) + wrapCount) % wrapCount;
+    }
+    if (index < 0 || index >= count)
+    {
+        return undefined;
+    }
+    return index;
+}
+
+/** Whether every homogeneous point of a grid carries a positive weight - the condition for the net to
+    be a valid NURBS at all. */
+function homogeneousWeightsPositive(grid is array) returns boolean
+{
+    for (var line in grid)
+    {
+        for (var point in line)
+        {
+            if (point[3] <= 0)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/** The fundamental point count of a direction for homogeneousNetChangeBound's neighbour wrapping: the
+    stored count less the `degree` wrap copies when the direction is periodic, 0 when it is clamped. */
+function directionWrapCount(isPeriodic is boolean, storedCount is number, degree is number) returns number
+{
+    return isPeriodic ? storedCount - degree : 0;
 }
 
 /**
  * Try removing ONE instance of the knot at `knotIndex` from every point array at once, all of them
  * sharing `knots`. NURBS Book Algorithm A5.8, transcribed from std's own removeKnot (proven code)
- * with TWO structural changes, both forced by the same fact — this module removes knots that are
+ * with three structural changes, all forced by the same fact — this module removes knots that are
  * not removable, where the book only ever removes knots it has already proved removable:
  *
- *   1. Instead of a per-array boolean removability test it returns the WORST deviation across all
- *      arrays, leaving the accept/reject decision to the caller.
+ *   1. Instead of a per-array boolean removability test it returns a bound on how far the curve or
+ *      surface the arrays make up moves, leaving the accept/reject decision to the caller.
  *   2. Where the recurrence produces two competing answers for the surviving control point, it
  *      takes their MIDPOINT rather than whichever one the shift happens to leave standing. See the
- *      even-window branch in the body; this is the fix for the one-sided lean, and it improves
- *      accuracy rather than only symmetry.
+ *      even-window branch in the body.
+ *   3. The bound is MEASURED, not read off the recurrence: the knot is inserted back into the result,
+ *      which puts it on the original knot vector index for index, and homogeneousNetChangeBound
+ *      compares the two nets there, weights included — std's removability test compares weights as
+ *      well as positions for the same reason.
  *
- * Returns { deviation, pointArrays, knots }. The returned arrays are the post-removal candidate;
- * the caller decides whether the deviation is affordable before adopting them.
+ * `crossDegree` and `crossWrapCount` describe the direction ACROSS the arrays — the other direction of
+ * a surface, whose neighbouring lines the bound must see. A lone curve passes 0 for both.
+ *
+ * Returns { deviation, weightsPositive, pointArrays, knots }. The returned arrays are the post-removal
+ * candidate; the caller decides whether the deviation is affordable before adopting them. When
+ * `weightsPositive` is false the candidate carries a weight at or below zero, is not a valid NURBS, and
+ * has no deviation.
  */
-function removeKnotFromPointArrays(pointArrays is array, knots is array, degree is number, knotIndex is number, multiplicity is number) returns map
+function removeKnotFromPointArrays(pointArrays is array, knots is array, degree is number, knotIndex is number,
+    multiplicity is number, crossDegree is number, crossWrapCount is number) returns map
 {
     const knotValue = knots[knotIndex];
     const knotCount = size(knots);
@@ -5619,7 +6108,6 @@ function removeKnotFromPointArrays(pointArrays is array, knots is array, degree 
     const last = knotIndex - multiplicity;
     const off = first - 1;
 
-    var worstDeviation = 0 * meter;
     var candidateArrays = makeArray(size(pointArrays), 0);
 
     for (var arrayIndex = 0; arrayIndex < size(pointArrays); arrayIndex += 1)
@@ -5645,33 +6133,19 @@ function removeKnotFromPointArrays(pointArrays is array, knots is array, degree 
             jj -= 1;
         }
 
-        // The removal is exact when the two ends of the recurrence meet; the gap between them (or,
-        // in the odd case, the distance from the original point to its reconstruction) IS the error
-        // removing this knot would introduce.
-        var deviation = 0 * meter;
         if (j - i < 0)
         {
             // EVEN WINDOW (degree - multiplicity odd): the forward and backward recurrences pass
             // each other instead of landing on a shared slot, so they produce TWO answers for the
             // one control point that survives. They agree exactly when the knot is removable, which
-            // is the only case A5.8 was ever written to handle — the NURBS Book tests `dist <= TOL`
-            // and only then proceeds, so which answer it keeps is invisible there and unspecified.
+            // is the only case A5.8 was written to handle — the NURBS Book tests `dist <= TOL` and
+            // only then proceeds, so which answer it keeps is unspecified there.
             //
-            // THIS MODULE REMOVES KNOTS THAT ARE NOT REMOVABLE, deliberately: seam healing and
-            // simplification both hand the caller a deviation instead of a boolean. That turns an
-            // unspecified choice into a load-bearing one, and taking either answer verbatim dumps
-            // the WHOLE disagreement onto the side whose reconstruction was discarded. The shift
-            // below keeps whichever slot index parity leaves standing, so the error always landed
-            // the same way round: measured on a mirror-symmetric net, a symmetric input came back
-            // lopsided by half the reported deviation, and the same geometry fed in mirrored gave a
-            // materially different answer. That is the one-sided lean, and its home is here rather
-            // than in any placement heuristic.
-            //
-            // The two answers bracket the truth, so an endpoint is the WORST available choice. The
-            // midpoint is exactly minimax on the control-point displacement this function reports:
-            // it halves the error rather than merely relocating it (measured 2.9x closer to the
-            // original curve on the symmetric two-face crease). Symmetry then falls out of
-            // minimizing the error, which is why there is no symmetry rule anywhere in this file.
+            // Here the knot need not be removable, so the choice decides where the error lands.
+            // Either answer verbatim puts the WHOLE disagreement on the side whose reconstruction was
+            // discarded, and which side that is depends on index parity, so a mirror-symmetric input
+            // would come back lopsided. The two answers bracket the truth; their midpoint splits the
+            // disagreement evenly, which is the minimax choice, and symmetric input stays symmetric.
             //
             // Centring in HOMOGENEOUS coordinates, not Cartesian, because the whole recurrence is
             // linear there — the midpoint of the two homogeneous answers is the point that a
@@ -5680,28 +6154,10 @@ function removeKnotFromPointArrays(pointArrays is array, knots is array, degree 
             //
             // Both slots take the centred value so the parity of the shift below stops mattering:
             // whichever one survives carries the same point, and no caller has to reason about it.
-            const forwardAnswer = temp[ii - 1];
-            const backwardAnswer = temp[jj + 1];
-            const centeredAnswer = 0.5 * (forwardAnswer + backwardAnswer);
+            const centeredAnswer = 0.5 * (temp[ii - 1] + temp[jj + 1]);
             temp[ii - 1] = centeredAnswer;
             temp[jj + 1] = centeredAnswer;
-
-            // The displacement ACTUALLY incurred, which is half the gap and is what a caller should
-            // be told it paid. Reported as the worse of the two sides rather than assumed even: the
-            // homogeneous midpoint of two points with different weights need not project to the
-            // Cartesian midpoint, so on a rational direction the two halves differ slightly. This
-            // keeps the number commensurable with the odd-window branch below, which likewise
-            // measures how far the net moved, so the greedy in simplifyDirection still compares
-            // like with like.
-            deviation = max(homogeneousPointDeviation(forwardAnswer, centeredAnswer),
-                    homogeneousPointDeviation(backwardAnswer, centeredAnswer));
         }
-        else
-        {
-            const alphaI = (knotValue - knots[i]) / (knots[i + degree + 1] - knots[i]);
-            deviation = homogeneousPointDeviation(points[i], alphaI * temp[ii + 1] + (1 - alphaI) * temp[ii - 1]);
-        }
-        worstDeviation = max(worstDeviation, deviation);
 
         // Build this array's post-removal points: the recurrence's interior values written back,
         // then everything past the removed point shifted down one.
@@ -5728,11 +6184,23 @@ function removeKnotFromPointArrays(pointArrays is array, knots is array, degree 
     {
         updatedKnots[k - 1] = updatedKnots[k];
     }
+    const removedKnots = subArray(updatedKnots, 0, knotCount - 1);
+
+    // The price: put the knot back, which is exact, and compare against the input on its own knot
+    // vector. Any difference left is what the removal changed.
+    var reinsertedArrays = makeArray(size(candidateArrays), 0);
+    for (var arrayIndex = 0; arrayIndex < size(candidateArrays); arrayIndex += 1)
+    {
+        reinsertedArrays[arrayIndex] = insertKnotOnce(candidateArrays[arrayIndex], removedKnots, degree, knotValue).controlPoints;
+    }
+    const change = homogeneousNetChangeBound(pointArrays, reinsertedArrays, crossDegree, crossWrapCount, degree, 0);
+    const weightsPositive = change.weightsPositive && homogeneousWeightsPositive(candidateArrays);
 
     return {
-            "deviation" : worstDeviation,
+            "deviation" : weightsPositive ? change.bound : undefined,
+            "weightsPositive" : weightsPositive,
             "pointArrays" : candidateArrays,
-            "knots" : subArray(updatedKnots, 0, knotCount - 1)
+            "knots" : removedKnots
         };
 }
 
@@ -5767,76 +6235,74 @@ function interiorKnotRemovalCandidates(knots is array, degree is number) returns
 
 /**
  * Reduce one direction to `targetCount` control points by repeatedly removing the CHEAPEST knot —
- * the one whose removal displaces the control net least, measured across the whole knot line.
+ * the one whose removal moves the surface least, by removeKnotFromPointArrays' bound across the whole
+ * knot line.
  *
  * Greedy least-error selection, re-evaluated every round because removing one knot changes what the
- * others cost. Returns the arrays, the knots, and the WORST deviation incurred, which the caller is
- * expected to report rather than swallow: this is the module's one lossy operation and the whole
- * basis for allowing it is that the price is measured and stated.
+ * others cost. Returns the arrays, the knots, and `deviation`, the SUM of the removals' bounds, which
+ * bounds the total move because each removal is measured against the net the previous one left. The
+ * caller is expected to report it rather than swallow it: this is a lossy operation, and the basis for
+ * allowing it is that the price is measured and stated.
  *
- * Stops early — short of the target — if no candidate remains, rather than mangling the surface to
- * hit a number.
+ * A candidate that would leave a weight at or below zero is never taken, and neither is a break of
+ * multiplicity degree + 1, which removal cannot heal. Stops early — short of the target — when no
+ * candidate remains, rather than mangling the surface to hit a number.
  *
- * THE `<` TIE-BREAK BELOW IS DELIBERATE AND WAS MEASURED. It gives the first — lowest-index, i.e.
- * leftmost — candidate every tie, which reads exactly like the one-sided lean removeKnotFromPointArrays
- * really did have, and an earlier pass here replaced it with whole-tie-group removal on that
- * suspicion. THAT CHANGE WAS WRONG AND IS REVERTED. Do not re-attempt it without new evidence:
+ * Ties go to the first candidate in knot order (the strict `<` below). Costs that differ only by
+ * rounding are not ties, so a mirror-symmetric net can still lose the right twin of a pair first.
  *
- *   - The greedy is ALREADY self-correcting across rounds. Removing the left twin of a mirror pair
- *     makes the right twin the cheapest candidate in the very next round, so pairs come out together
- *     without anyone arranging it. On a mirror-symmetric fixture every EVEN removal count lands
- *     exactly symmetric under the existing code.
- *   - What is left at ODD removal counts is not a bias but arithmetic: one knot of a tied pair has to
- *     go, and no rule makes that symmetric. Its magnitude is the removal cost the caller already
- *     accepted and had reported.
- *   - Group commitment measured strictly worse. Across 348 reduction cases it changed the outcome in
- *     12 and was worse in all 12, never better; mean deviation on symmetric fixtures rose from 0.081
- *     to 0.124, and the results were LESS mirror-symmetric, not more, because overriding the greedy's
- *     next choice sends the trajectory somewhere else and a greedy is chaotic downstream of a tie.
- *
- * The lean this function was accused of lives in removeKnotFromPointArrays' even-window branch, where
- * it was real, avoidable and is now fixed. Fixing it there is what makes the tie-break here harmless.
+ * `crossDegree` and `crossWrapCount` describe the direction across the arrays, as in
+ * removeKnotFromPointArrays.
  */
-function simplifyDirection(pointArrays is array, knots is array, degree is number, targetCount is number) returns map
+function simplifyDirection(pointArrays is array, knots is array, degree is number, targetCount is number,
+    crossDegree is number, crossWrapCount is number) returns map
 {
     var currentArrays = pointArrays;
     var currentKnots = knots;
-    var worstDeviation = 0 * meter;
+    var totalDeviation = 0 * meter;
 
     while (size(currentArrays[0]) > targetCount)
     {
-        const candidates = interiorKnotRemovalCandidates(currentKnots, degree);
-        if (size(candidates) == 0)
-        {
-            break;
-        }
-
         var bestResult = undefined;
-        for (var candidate in candidates)
+        for (var candidate in interiorKnotRemovalCandidates(currentKnots, degree))
         {
-            const attempt = removeKnotFromPointArrays(currentArrays, currentKnots, degree, candidate.index, candidate.multiplicity);
+            if (candidate.multiplicity > degree)
+            {
+                continue;
+            }
+            const attempt = removeKnotFromPointArrays(currentArrays, currentKnots, degree, candidate.index,
+                candidate.multiplicity, crossDegree, crossWrapCount);
+            if (!attempt.weightsPositive)
+            {
+                continue;
+            }
             if (bestResult == undefined || attempt.deviation < bestResult.deviation)
             {
                 bestResult = attempt;
             }
         }
+        if (bestResult == undefined)
+        {
+            break;
+        }
 
         currentArrays = bestResult.pointArrays;
         currentKnots = bestResult.knots;
-        worstDeviation = max(worstDeviation, bestResult.deviation);
+        totalDeviation += bestResult.deviation;
     }
 
-    return { "pointArrays" : currentArrays, "knots" : currentKnots, "deviation" : worstDeviation };
+    return { "pointArrays" : currentArrays, "knots" : currentKnots, "deviation" : totalDeviation };
 }
 
 /**
- * Remove every knot whose removal moves the surface by less than `tolerance` — CLEANUP of redundant
+ * Remove knots for as long as the surface's TOTAL move stays within `tolerance` — CLEANUP of redundant
  * representation, not reduction toward a budget. CLAMPED DIRECTIONS ONLY; a periodic direction is
  * returned untouched (see the body for why, and why untouched is the right answer rather than a
  * best effort).
  *
- * A knot is removed only if it is genuinely free at the given tolerance; anything that would move
- * the surface further is kept. The worst deviation actually incurred comes back in `deviation`.
+ * Each removal's bound is added to a running total across both directions, and a knot is removed only
+ * if the total, with it, still fits the tolerance and every weight stays positive. That total comes
+ * back in `deviation`, and it bounds how far the result is from the input.
  *
  * The motivating case — a kernel cylinder whose Bezier arc joints carry multiplicity == degree,
  * dragging Greville abscissae together so a refined cylinder's control points bunch at the joints —
@@ -5847,13 +6313,18 @@ export function removeRedundantSurfaceKnots(surface is map, tolerance is ValueWi
 {
     var normalized = normalizeSurfaceDefinition(surface);
     var homogeneousGrid = combineSurfaceControlPointsAndWeights(normalized.controlPoints, normalized.weights);
-    var worstDeviation = 0 * meter;
+    var totalDeviation = 0 * meter;
 
     for (var isUDirection in [true, false])
     {
         const degree = isUDirection ? normalized.uDegree : normalized.vDegree;
         const isPeriodic = isUDirection ? normalized.isUPeriodic == true : normalized.isVPeriodic == true;
         var workingKnots = isUDirection ? normalized.uKnots : normalized.vKnots;
+        // The direction ACROSS the arrays: V for the U pass, which works on columns, and U for the V pass.
+        const crossDegree = isUDirection ? normalized.vDegree : normalized.uDegree;
+        const crossWrapCount = isUDirection ?
+            directionWrapCount(normalized.isVPeriodic == true, size(homogeneousGrid[0]), normalized.vDegree) :
+            directionWrapCount(normalized.isUPeriodic == true, size(homogeneousGrid), normalized.uDegree);
 
         // A PERIODIC direction is left exactly alone. A first attempt did clean it, through the
         // tile / operate / slice window that refinement and elevation use, and it MOVED THE
@@ -5894,20 +6365,20 @@ export function removeRedundantSurfaceKnots(surface is map, tolerance is ValueWi
             {
                 break;
             }
-            // Candidates come from a DIFFERENT list per form, and conflating them is what made an
-            // earlier version throw: interiorKnotRemovalCandidates rests on interiorKnotRun, which
+            // Candidates come from a DIFFERENT list per form, and conflating them throws:
+            // interiorKnotRemovalCandidates rests on interiorKnotRun, which
             // requires a CLAMPED array with degree-known ends. A periodic direction's stored array
             // is wrap-padded and unclamped, so its candidates are the distinct FUNDAMENTAL knot
             // values instead — where every entry is interior and there are no clamped ends at all.
             for (var candidate in interiorKnotRemovalCandidates(workingKnots, degree))
             {
                 const attempt = try silent(removeKnotFromPointArrays(arrays, workingKnots, degree,
-                            candidate.index, candidate.multiplicity));
-                if (attempt != undefined && attempt.deviation <= tolerance)
+                            candidate.index, candidate.multiplicity, crossDegree, crossWrapCount));
+                if (attempt != undefined && attempt.weightsPositive && totalDeviation + attempt.deviation <= tolerance)
                 {
                     arrays = attempt.pointArrays;
                     workingKnots = attempt.knots;
-                    worstDeviation = max(worstDeviation, attempt.deviation);
+                    totalDeviation += attempt.deviation;
                     madeProgress = true;
                     break;
                 }
@@ -5940,7 +6411,7 @@ export function removeRedundantSurfaceKnots(surface is map, tolerance is ValueWi
     const separated = separateSurfaceControlPointsAndWeights(homogeneousGrid);
     normalized.controlPoints = separated.points;
     normalized.weights = separated.weights;
-    normalized.deviation = worstDeviation;
+    normalized.deviation = totalDeviation;
     return normalized;
 }
 
@@ -5950,10 +6421,10 @@ export function removeRedundantSurfaceKnots(surface is map, tolerance is ValueWi
  * simplify an over-dense net rather than only add to it.
  *
  * LOSSY BY CONSTRUCTION, and that is the point: removing a knot that is not exactly removable moves
- * the surface. The returned map carries `deviation`, the worst control-point displacement incurred,
- * and callers are expected to surface it. Where the knots ARE exactly removable — every knot this
- * module's own refinement inserted, for instance — the deviation comes back at zero and the
- * round trip is exact.
+ * the surface. The returned map carries `deviation`, a bound on how far the surface moved — the sum of
+ * the U and V passes' totals — and callers are expected to surface it. Where the knots ARE exactly
+ * removable — every knot this module's own refinement inserted, for instance — the deviation comes back
+ * at zero and the round trip is exact.
  *
  * A direction already at or below its target is left completely alone. A target of 0 means "no
  * request", matching refineSurfaceToControlPointCounts' convention.
@@ -5967,13 +6438,13 @@ export function removeRedundantSurfaceKnots(surface is map, tolerance is ValueWi
 export function simplifySurfaceToControlPointCounts(surface is map, targetUCount is number, targetVCount is number) returns map
 {
     var normalized = normalizeSurfaceDefinition(surface);
-    var worstDeviation = 0 * meter;
+    var totalDeviation = 0 * meter;
 
     const wantsU = targetUCount > 0 && size(normalized.controlPoints) > targetUCount;
     const wantsV = targetVCount > 0 && size(normalized.controlPoints[0]) > targetVCount;
     if (!wantsU && !wantsV)
     {
-        normalized.deviation = worstDeviation;
+        normalized.deviation = totalDeviation;
         return normalized;
     }
     if ((wantsU && normalized.isUPeriodic == true) || (wantsV && normalized.isVPeriodic == true))
@@ -6003,8 +6474,9 @@ export function simplifySurfaceToControlPointCounts(surface is map, targetUCount
             columns[columnIndex] = column;
         }
 
-        const simplified = simplifyDirection(columns, normalized.uKnots, normalized.uDegree, targetUCount);
-        worstDeviation = max(worstDeviation, simplified.deviation);
+        const simplified = simplifyDirection(columns, normalized.uKnots, normalized.uDegree, targetUCount,
+            normalized.vDegree, directionWrapCount(normalized.isVPeriodic == true, columnCount, normalized.vDegree));
+        totalDeviation += simplified.deviation;
 
         const newRowCount = size(simplified.pointArrays[0]);
         var rebuiltGrid = makeArray(newRowCount, 0);
@@ -6024,8 +6496,9 @@ export function simplifySurfaceToControlPointCounts(surface is map, targetUCount
     if (wantsV)
     {
         // V runs across rows, which the grid already stores directly — no transpose needed.
-        const simplified = simplifyDirection(homogeneousGrid, normalized.vKnots, normalized.vDegree, targetVCount);
-        worstDeviation = max(worstDeviation, simplified.deviation);
+        const simplified = simplifyDirection(homogeneousGrid, normalized.vKnots, normalized.vDegree, targetVCount,
+            normalized.uDegree, directionWrapCount(normalized.isUPeriodic == true, size(homogeneousGrid), normalized.uDegree));
+        totalDeviation += simplified.deviation;
         homogeneousGrid = simplified.pointArrays;
         normalized.vKnots = knotArray(simplified.knots);
     }
@@ -6033,8 +6506,286 @@ export function simplifySurfaceToControlPointCounts(surface is map, targetUCount
     const separated = separateSurfaceControlPointsAndWeights(homogeneousGrid);
     normalized.controlPoints = separated.points;
     normalized.weights = separated.weights;
-    normalized.deviation = worstDeviation;
+    normalized.deviation = totalDeviation;
     return normalized;
+}
+
+// ============================================================================================
+// CLAMPED SIMPLIFICATION BY LEAST-SQUARES PROJECTION.
+//
+// The clamped counterpart of periodicSimplificationOperators below, and the operation knot removal
+// only approximates. Removal walks a sequence of local eliminations and lands on A member of the
+// coarser space; the projection lands on the BEST one, from the same three steps stated there:
+//
+//   1. Form the common refinement U_com = U_cur union U_tgt (per-value max multiplicity). Both
+//      spline spaces are subspaces of S(U_com).
+//   2. Lift the current points into S(U_com) EXACTLY, by knot insertion.
+//   3. Solve min ||A*Q - P_com|| where A is the refinement operator S(U_tgt) -> S(U_com).
+//
+// Every property the periodic section claims holds here and for the same reasons: the surface is
+// never evaluated, the result is EXACT when the spline really does lie in S(U_tgt) since A has full
+// column rank, and the error bound is STRUCTURAL rather than sampled -
+//
+//     ||S_tgt(t) - S_cur(t)|| = ||sum_i N_i(t) * R_i|| <= max_i ||R_i||,   R = A*Q - P_com
+//
+// a sup bound over the whole domain from control points alone. That last property is what a sampled
+// measurement cannot supply: at a healed seam the entire error lives inside one span, so span
+// sampling steps over exactly the thing being bounded.
+//
+// The clamped case needs none of the cyclic machinery - no folding of columns modulo n, no wrap
+// rows, no truncation of duplicate equations - because a clamped refinement operator's rows are
+// already stated over the unknowns themselves.
+// ============================================================================================
+
+/** True when two knot vectors are the same vector to within KNOT_PARAMETER_TOLERANCE. */
+function knotVectorsMatch(knots is array, otherKnots is array) returns boolean
+{
+    if (size(knots) != size(otherKnots))
+    {
+        return false;
+    }
+    for (var index = 0; index < size(knots); index += 1)
+    {
+        if (abs(knots[index] - otherKnots[index]) > KNOT_PARAMETER_TOLERANCE)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** The operator that leaves a direction exactly alone, in the module's standard operator shape.
+    Every row is a single term of weight 1, which applyKnotRefinementOperator copies straight
+    through with no arithmetic at all. */
+function identityDirectionOperator(knots is array, degree is number) returns map
+{
+    const count = size(knots) - degree - 1;
+    var rows = makeArray(count, 0);
+    for (var index = 0; index < count; index += 1)
+    {
+        rows[index] = [{ "index" : index, "weight" : 1 }];
+    }
+    return {
+            "degree" : degree,
+            "inputCount" : count,
+            "outputCount" : count,
+            "knots" : knots,
+            "rows" : rows
+        };
+}
+
+/**
+ * The three operators carrying one CLAMPED direction from `knots` onto `targetKnots`, which must
+ * span the same domain and describe a genuinely coarser space.
+ *
+ * `toCommon` current points -> common-refinement points. EXACT.
+ * `simplify` common-refinement points -> target points. The projection.
+ * `backToCommon` target points -> common-refinement points. EXACT, and only for measuring the
+ *      residual: applying it after `simplify` lands back in the space `toCommon`'s output lives in,
+ *      which is what makes the two directly comparable.
+ *
+ * All three carry the module's standard operator shape, so every existing applier - including both
+ * tensor appliers - drives them with no special casing.
+ *
+ * A target equal to `knots` is the identity in all three, taken here rather than left to the
+ * general path: a caller sizing one direction at a time holds the other one fixed on every
+ * projection, and the general path would build and factor a dense identity of that direction's full
+ * size each time.
+ */
+function clampedProjectionOperators(knots is array, degree is number, targetKnots is array) returns map
+{
+    if (knotVectorsMatch(knots, targetKnots))
+    {
+        const identity = identityDirectionOperator(knots, degree);
+        return {
+                "toCommon" : identity,
+                "backToCommon" : identity,
+                "commonN" : identity.outputCount,
+                "simplify" : identity
+            };
+    }
+
+    const commonKnots = mergeKnotVectors(knots, targetKnots, degree);
+    const toCommon = knotRefinementOperator(knots, degree, insertionsToReach(knots, commonKnots, degree));
+    const backToCommon = knotRefinementOperator(targetKnots, degree, insertionsToReach(targetKnots, commonKnots, degree));
+
+    const targetN = size(targetKnots) - degree - 1;
+    const commonN = size(commonKnots) - degree - 1;
+
+    // Both refinements must land in the SAME space, or the residual compares points that do not
+    // correspond and the reported deviation is meaningless. The two insertion lists are built
+    // independently from the same merge, so this is a genuine cross-check of that merge.
+    if (toCommon.outputCount != commonN || backToCommon.outputCount != commonN)
+    {
+        throw "splineRefinementUtils: clamped projection's two refinements disagree on the common space (" ~
+            toCommon.outputCount ~ " and " ~ backToCommon.outputCount ~ ", expected " ~ commonN ~ ").";
+    }
+
+    // Dense A: commonN equations over targetN unknowns.
+    var denseA = makeArray(commonN, 0);
+    for (var row = 0; row < commonN; row += 1)
+    {
+        var denseRow = makeArray(targetN, 0);
+        for (var term in backToCommon.rows[row])
+        {
+            denseRow[term.index] = denseRow[term.index] + term.weight;
+        }
+        denseA[row] = denseRow;
+    }
+
+    // Which rows actually touch each unknown. A refinement operator's rows carry at most degree + 1
+    // nonzero terms, so each COLUMN is nonzero on only a handful of rows. Skipping the rest is
+    // EXACT, not an approximation: a skipped row contributes a factor of zero, and the surviving
+    // rows are still visited in ascending order so even the rounding is untouched.
+    var rowsTouchingUnknown = makeArray(targetN, []);
+    for (var row = 0; row < commonN; row += 1)
+    {
+        for (var i = 0; i < targetN; i += 1)
+        {
+            if (denseA[row][i] != 0)
+            {
+                rowsTouchingUnknown[i] = append(rowsTouchingUnknown[i], row);
+            }
+        }
+    }
+
+    // Normal equations. transpose(A)*A is targetN x targetN, symmetric, banded, and positive
+    // definite because a refinement operator between nested spline spaces is injective.
+    var normalMatrix = makeArray(targetN, 0);
+    for (var i = 0; i < targetN; i += 1)
+    {
+        const contributingRows = rowsTouchingUnknown[i];
+        var normalRow = makeArray(targetN, 0);
+        for (var j = 0; j < targetN; j += 1)
+        {
+            var sum = 0;
+            for (var index = 0; index < size(contributingRows); index += 1)
+            {
+                const row = contributingRows[index];
+                sum = sum + denseA[row][i] * denseA[row][j];
+            }
+            normalRow[j] = sum;
+        }
+        normalMatrix[i] = normalRow;
+    }
+
+    var transposedA = makeArray(targetN, 0);
+    for (var i = 0; i < targetN; i += 1)
+    {
+        var transposedRow = makeArray(commonN, 0);
+        for (var row = 0; row < commonN; row += 1)
+        {
+            transposedRow[row] = denseA[row][i];
+        }
+        transposedA[i] = transposedRow;
+    }
+
+    // pseudoInverse = inverse(transpose(A)*A) * transpose(A), built once and reused down every row
+    // or column of the grid - the amortization the whole operator layer exists for.
+    const pseudoInverse = choleskySolve(choleskyFactor(normalMatrix), transposedA);
+
+    return {
+            "toCommon" : toCommon,
+            "backToCommon" : backToCommon,
+            "commonN" : commonN,
+            "simplify" : {
+                    "degree" : degree,
+                    "inputCount" : commonN,
+                    "outputCount" : targetN,
+                    "knots" : knotArray(targetKnots),
+                    "rows" : sparsifyCoefficientRows(pseudoInverse)
+                }
+        };
+}
+
+/**
+ * The least-squares projection of `surface` onto the spline space of `targetUKnots` x `targetVKnots`,
+ * with the structural bound on how far it moved and the per-index residuals that say WHERE.
+ *
+ * CLAMPED DIRECTIONS ONLY. A periodic direction has its own cyclic projection
+ * (simplifySurfacePeriodicDirections) and is rejected here rather than silently clamped.
+ *
+ * Both directions are projected in turn through the shared operators, so every row lands on an
+ * identical knot vector and the whole grid costs one factorization per direction. The residual is
+ * then measured once, in the common refinement of BOTH directions, which is the only space where
+ * the two nets are index-aligned.
+ *
+ * @param surface {map}
+ * @param targetUKnots {array} : same domain as the surface's U knots, a coarser or equal space
+ * @param targetVKnots {array} : likewise for V
+ * @returns {map} : the projected surface, plus `deviation` - a sup bound over the whole domain -
+ *                  and `uResidualPeak` / `vResidualPeak`, the parameter in each direction carrying
+ *                  the worst residual, for a caller choosing where to refine the target
+ */
+export function projectSurfaceOntoKnotVectors(surface is map, targetUKnots is array, targetVKnots is array) returns map
+{
+    var normalized = normalizeSurfaceDefinition(surface);
+    if (normalized.isUPeriodic == true || normalized.isVPeriodic == true)
+    {
+        throw "splineRefinementUtils: projectSurfaceOntoKnotVectors handles CLAMPED directions only; a periodic " ~
+            "direction must go through simplifySurfacePeriodicDirections, whose projection is cyclic.";
+    }
+
+    const uOperators = clampedProjectionOperators(normalized.uKnots, normalized.uDegree, targetUKnots);
+    const vOperators = clampedProjectionOperators(normalized.vKnots, normalized.vDegree, targetVKnots);
+
+    const original = combineSurfaceControlPointsAndWeights(normalized.controlPoints, normalized.weights);
+
+    // Lift into the common refinement of both directions. EXACT, so this is the reference the
+    // residual is measured against.
+    var reference = applyKnotRefinementOperatorDownColumns(uOperators.toCommon, original);
+    reference = applyKnotRefinementOperatorAcrossRows(vOperators.toCommon, reference);
+
+    // Project, then lift the projection back into that same space to compare.
+    var projected = applyKnotRefinementOperatorDownColumns(uOperators.simplify, reference);
+    projected = applyKnotRefinementOperatorAcrossRows(vOperators.simplify, projected);
+
+    var lifted = applyKnotRefinementOperatorDownColumns(uOperators.backToCommon, projected);
+    lifted = applyKnotRefinementOperatorAcrossRows(vOperators.backToCommon, lifted);
+
+    const uGreville = grevilleAbscissae(uOperators.toCommon.knots, normalized.uDegree);
+    const vGreville = grevilleAbscissae(vOperators.toCommon.knots, normalized.vDegree);
+
+    // The bound, and its contributions marginalized onto each direction. A caller refining the target
+    // needs to know WHICH SPAN is short, not just where the single worst point sits, and one projection
+    // carries that for every span at once - which is what lets a control point budget be spent in a
+    // handful of projections instead of one per knot. Rows of the grid run along U.
+    const change = homogeneousNetChangeBound(reference, lifted, normalized.uDegree, 0, normalized.vDegree, 0);
+    if (!change.weightsPositive || !homogeneousWeightsPositive(projected))
+    {
+        throw "splineRefinementUtils: projecting this rational surface onto the requested knot vectors leaves a " ~
+            "weight at or below zero, which is not a valid surface. Allow more control points (or a tighter " ~
+            "tolerance) so the projection stays closer to the original.";
+    }
+    const uProfile = change.acrossProfile;
+    const vProfile = change.alongProfile;
+    const worst = change.bound;
+    const uResidualPeak = uGreville[change.peakAcrossIndex];
+    const vResidualPeak = vGreville[change.peakAlongIndex];
+
+    var uResidualProfile = makeArray(size(uProfile), 0);
+    for (var index = 0; index < size(uProfile); index += 1)
+    {
+        uResidualProfile[index] = { "parameter" : uGreville[index], "residual" : uProfile[index] };
+    }
+    var vResidualProfile = makeArray(size(vProfile), 0);
+    for (var index = 0; index < size(vProfile); index += 1)
+    {
+        vResidualProfile[index] = { "parameter" : vGreville[index], "residual" : vProfile[index] };
+    }
+
+    const separated = separateSurfaceControlPointsAndWeights(projected);
+    var result = normalized;
+    result.controlPoints = separated.points;
+    result.weights = separated.weights;
+    result.uKnots = targetUKnots is KnotArray ? targetUKnots : knotArray(targetUKnots);
+    result.vKnots = targetVKnots is KnotArray ? targetVKnots : knotArray(targetVKnots);
+    result.deviation = worst;
+    result.uResidualPeak = uResidualPeak;
+    result.vResidualPeak = vResidualPeak;
+    result.uResidualProfile = uResidualProfile;
+    result.vResidualProfile = vResidualProfile;
+    return result;
 }
 
 // ============================================================================================
@@ -6050,8 +6801,8 @@ export function simplifySurfaceToControlPointCounts(surface is map, targetUCount
 // the STRUCTURE requires it, and any nonlinear map on control points — an FFD lattice, say —
 // destroys the arrangement. opCreateBSplineSurface then refuses the body outright:
 // PERIODIC_BSPLINESURFACE_NOT_SMOOTH when the offending join is the seam, BSPLINESURFACE_NOT_G1
-// when it is interior. Measured 2026-08-10, with refinement and elevation both disabled, so
-// neither is implicated.
+// when it is interior. This happens with refinement and elevation both disabled, so neither is
+// the cause.
 //
 // Knot INSERTION cannot fix this — it only ever raises multiplicity. Knot REMOVAL cannot either:
 // removeRedundantSurfaceKnots' own comment records a periodic attempt that returned a cylinder
@@ -6518,10 +7269,15 @@ function periodicSimplificationOperators(knots is array, degree is number, targe
  * surface's own structure — a revolve's arc joins stay knot lines — and doubling keeps every pass
  * balanced. If the cap is reached the best result so far is returned WITH its true deviation, for
  * the caller to warn about; silently returning something further out than requested is the one
- * outcome this must not have.
+ * outcome this must not have. A pass whose projection leaves a weight at or below zero is never a
+ * result; if no pass is valid, the direction is returned untouched.
+ *
+ * The deviation is homogeneousNetChangeBound in the shared basis, with the arrays' own direction
+ * wrapping at its fundamental count; `crossDegree` and `crossWrapCount` describe the direction across
+ * the arrays, as in removeKnotFromPointArrays.
  */
 function simplifyPeriodicDirectionToTolerance(pointArrays is array, knots is array, degree is number,
-    tolerance is ValueWithUnits) returns map
+    tolerance is ValueWithUnits, crossDegree is number, crossWrapCount is number) returns map
 {
     if (!periodicDirectionCanCrease(knots, degree))
     {
@@ -6548,32 +7304,33 @@ function simplifyPeriodicDirectionToTolerance(pointArrays is array, knots is arr
             const operators = periodicSimplificationOperators(knots, degree, breakpoints);
 
             var simplifiedArrays = makeArray(size(pointArrays), 0);
-            var worstDeviation = 0 * meter;
+            var commonArrays = makeArray(size(pointArrays), 0);
+            var rebuiltArrays = makeArray(size(pointArrays), 0);
             for (var arrayIndex = 0; arrayIndex < size(pointArrays); arrayIndex += 1)
             {
                 const common = applyKnotRefinementOperator(operators.toCommon, pointArrays[arrayIndex]);
                 const simplified = applyKnotRefinementOperator(operators.simplify, common);
                 simplifiedArrays[arrayIndex] = simplified;
-
-                // The residual, measured in the shared basis S(U_common) — the partition-of-unity
-                // bound. Only the FUNDAMENTAL rows are measured; the wrap rows are their images and
-                // would report the same numbers twice.
-                const rebuilt = applyKnotRefinementOperator(operators.backToCommon, simplified);
-                for (var row = 0; row < operators.commonN; row += 1)
-                {
-                    worstDeviation = max(worstDeviation, homogeneousPointDeviation(rebuilt[row], common[row]));
-                }
+                commonArrays[arrayIndex] = common;
+                rebuiltArrays[arrayIndex] = applyKnotRefinementOperator(operators.backToCommon, simplified);
             }
 
-            best = {
-                    "pointArrays" : simplifiedArrays,
-                    "knots" : operators.simplify.knots,
-                    "deviation" : worstDeviation,
-                    "changed" : true
-                };
-            if (worstDeviation <= tolerance)
+            // Measured in the shared basis S(U_common), where both nets are index-aligned. The wrap
+            // rows are images of the fundamental ones, so they only repeat what those report.
+            const change = homogeneousNetChangeBound(commonArrays, rebuiltArrays, crossDegree, crossWrapCount,
+                degree, operators.commonN);
+            if (change.weightsPositive && homogeneousWeightsPositive(simplifiedArrays))
             {
-                return best;
+                best = {
+                        "pointArrays" : simplifiedArrays,
+                        "knots" : operators.simplify.knots,
+                        "deviation" : change.bound,
+                        "changed" : true
+                    };
+                if (change.bound <= tolerance)
+                {
+                    return best;
+                }
             }
         }
         breakpoints = bisectPeriodicBreakpoints(breakpoints, period);
@@ -6602,9 +7359,9 @@ function simplifyPeriodicDirectionToTolerance(pointArrays is array, knots is arr
  *
  * A direction that is not periodic, or that already cannot crease, is left completely alone — so
  * this is safe to call on any surface and costs one knot scan when there is nothing to do. The
- * returned map carries `deviation` (worst certified control-point displacement, zero when the
- * simplification was exact) and `simplified` (whether anything changed), matching the convention on
- * simplifySurfaceToControlPointCounts and removeRedundantSurfaceKnots.
+ * returned map carries `deviation` (a certified bound on how far the surface moved, the sum of both
+ * directions' bounds, zero when the simplification was exact) and `simplified` (whether anything
+ * changed), matching the convention on simplifySurfaceToControlPointCounts and removeRedundantSurfaceKnots.
  *
  * NOT applied to clamped directions, deliberately. The same C0 hazard exists there — an elevated or
  * Bezier-decomposed clamped direction creases under deformation too — but a clamped direction's
@@ -6616,19 +7373,20 @@ export function simplifySurfacePeriodicDirections(surface is map, tolerance is V
 {
     var normalized = normalizeSurfaceDefinition(surface);
     var homogeneousGrid = combineSurfaceControlPointsAndWeights(normalized.controlPoints, normalized.weights);
-    var worstDeviation = 0 * meter;
+    var totalDeviation = 0 * meter;
     var anySimplified = false;
 
     if (normalized.isVPeriodic == true)
     {
         // V runs across rows, which the grid already stores directly — no transpose needed.
         const simplified = simplifyPeriodicDirectionToTolerance(homogeneousGrid, normalized.vKnots,
-                normalized.vDegree, tolerance);
+                normalized.vDegree, tolerance, normalized.uDegree,
+                directionWrapCount(normalized.isUPeriodic == true, size(homogeneousGrid), normalized.uDegree));
         if (simplified.changed)
         {
             homogeneousGrid = simplified.pointArrays;
             normalized.vKnots = knotArray(simplified.knots);
-            worstDeviation = max(worstDeviation, simplified.deviation);
+            totalDeviation += simplified.deviation;
             anySimplified = true;
         }
     }
@@ -6651,7 +7409,8 @@ export function simplifySurfacePeriodicDirections(surface is map, tolerance is V
         }
 
         const simplified = simplifyPeriodicDirectionToTolerance(columns, normalized.uKnots,
-                normalized.uDegree, tolerance);
+                normalized.uDegree, tolerance, normalized.vDegree,
+                directionWrapCount(normalized.isVPeriodic == true, columnCount, normalized.vDegree));
         if (simplified.changed)
         {
             const newRowCount = size(simplified.pointArrays[0]);
@@ -6667,7 +7426,7 @@ export function simplifySurfacePeriodicDirections(surface is map, tolerance is V
             }
             homogeneousGrid = rebuilt;
             normalized.uKnots = knotArray(simplified.knots);
-            worstDeviation = max(worstDeviation, simplified.deviation);
+            totalDeviation += simplified.deviation;
             anySimplified = true;
         }
     }
@@ -6675,7 +7434,7 @@ export function simplifySurfacePeriodicDirections(surface is map, tolerance is V
     const separated = separateSurfaceControlPointsAndWeights(homogeneousGrid);
     normalized.controlPoints = separated.points;
     normalized.weights = separated.weights;
-    normalized.deviation = worstDeviation;
+    normalized.deviation = totalDeviation;
     normalized.simplified = anySimplified;
     return normalized;
 }
@@ -7685,7 +8444,7 @@ export function rewindowPeriodicSurfaceDirection(surface is map, isUDirection is
  * applyAlignmentTransform flip — a hand-rolled `1 - knot` reflection — is exact only for the
  * RAW kernel forms it predates (clamped and closed-clamped on a [0, 1] domain); on a wrap form
  * it leaves the split seam run in place, which made a reversed revolve direction unshareable
- * with its unreversed partner (the live cone-to-cylinder multiplicity-cap throw, 2026-08-08).
+ * with its unreversed partner (a cone-to-cylinder share then throws at the multiplicity cap).
  */
 export function reverseSurfaceDirection(surface is map, isUDirection is boolean) returns map
 {
@@ -8288,4 +9047,791 @@ export function prepareSurfaceForDeformation(surface is map, targetUDegree is nu
         ? elevateSurfaceDegrees(normalized, targetUDegree, targetVDegree) : normalized;
     return (size(elevated.controlPoints) < targetUCount || size(elevated.controlPoints[0]) < targetVCount)
         ? refineSurfaceToControlPointCounts(elevated, targetUCount, targetVCount) : elevated;
+}
+
+// ============================================================================================
+// Layer 3 — DEVELOPMENT. Unrolling a surface into the plane.
+//
+// WHAT THIS IS FOR (spec section 9.4): the flattening feature needs the inverse of opWrap for
+// arbitrary trimmed developable geometry — take a folded sheet and lay it flat, keeping its
+// boundary and its holes. std has no such operation at any level: opWrap is hardcoded to
+// plane <-> cylinder/cone and its mapping is inside a native builtin, and the sheet metal flat
+// pattern is a rigid per-wall placement computed from bend attributes, not a surface unroll.
+//
+// THE CONSTRUCTION, and why it is only three quantities. A development is an isometry, so it must
+// preserve the two things an isometry preserves and can be built out of nothing else:
+//   - ARC LENGTH along any curve, which is the `speed` |c'| of an isocurve;
+//   - GEODESIC CURVATURE of any curve, which is how fast it turns inside the surface;
+//   - the ANGLE between two directions at a point, which for the two isoparametric directions is
+//     isoparametricAngle above.
+// So: develop ONE base isocurve by integrating its turning, then hang every transverse isocurve
+// off that base at the metric angle and integrate each of those the same way. The result is a
+// grid of planar points, and for a genuinely developable surface it is the exact development up
+// to the quadrature error and up to the rigid placement of the base curve's start, which is
+// arbitrary anyway.
+//
+// WHY THE BASE CURVE SITS AT THE ARC-LENGTH MEDIAN and not at the domain midpoint. On a surface
+// with Gaussian curvature that is NOT zero there is no isometry at all, and this construction
+// then returns a best effort whose error grows with how far a transverse curve has to be
+// integrated away from the base. Putting the base at the arc-length median halves the worst-case
+// distance; putting it at the parameter midpoint halves the wrong thing, since parameter width is
+// not arc length (the whole subject of the ARC-LENGTH section above).
+//
+// The honest number for how wrong the result is comes from metricDistortionBetweenSurfaces, which
+// compares the first fundamental forms of the source and the fitted flat surface directly. That
+// measurement is the deliverable for a non-developable input, not a failure — a caller cannot
+// decide whether a 0.4% stretch matters for its material and its part, and this module must not
+// decide for it.
+// ============================================================================================
+
+/**
+ * The Greville abscissae of a knot vector: control point i's own parameter, the average of the
+ * `degree` knots following knots[i].
+ *
+ * These are where a control point effectively "lives" in parameter space, and they are the right
+ * stations to sample a development at when the result will be interpolated back onto THE SAME knot
+ * vector — the interpolation system is then guaranteed nonsingular (Schoenberg-Whitney is
+ * satisfied by construction, since abscissa i lies strictly inside the support of basis function
+ * i) and the reconstruction reproduces the original exactly when the data came from it.
+ *
+ * @param knots {array} : plain numbers, size = controlPointCount + degree + 1
+ * @returns {array} : one parameter per control point, non-decreasing; strictly increasing whenever
+ *      no interior knot reaches multiplicity `degree` + 1
+ */
+export function grevilleAbscissae(knots is array, degree is number) returns array
+{
+    const controlPointCount = size(knots) - degree - 1;
+    if (controlPointCount < 1)
+    {
+        throw "splineRefinementUtils: a knot vector of size " ~ size(knots) ~ " at degree " ~ degree ~
+            " describes no control points at all - it is too short by " ~ (degree + 2 - size(knots)) ~ " entries.";
+    }
+
+    var abscissae = makeArray(controlPointCount, 0);
+    for (var index = 0; index < controlPointCount; index += 1)
+    {
+        if (degree == 0)
+        {
+            abscissae[index] = knots[index];
+        }
+        else
+        {
+            var total = 0;
+            for (var offset = 1; offset <= degree; offset += 1)
+            {
+                total += knots[index + offset];
+            }
+            abscissae[index] = total / degree;
+        }
+    }
+    return abscissae;
+}
+
+/**
+ * The parameter at which a direction has covered `fraction` of its total arc length. `fraction` 0
+ * gives the domain start, 1 the domain end, 0.5 the ARC-LENGTH MEDIAN — which is the parameter the
+ * development wants for its base curve, and which is not the parameter midpoint on any surface
+ * whose parameterization has varying speed (a rational circle's does, strongly).
+ *
+ * Exported wrapper over the private profile machinery; the accuracy is that of
+ * directionArcLengthProfile's per-span chord sums.
+ */
+export function parameterAtDirectionArcLengthFraction(surface is map, isUDirection is boolean, fraction is number) returns number
+{
+    if (fraction < 0 || fraction > 1)
+    {
+        throw "splineRefinementUtils: an arc-length fraction must lie in [0, 1]; got " ~ fraction ~ ".";
+    }
+    const profile = directionArcLengthProfile(surface, isUDirection);
+    return parameterAtArcLength(profile, fraction * profile.cumulative[size(profile.cumulative) - 1]);
+}
+
+/** The two rates the development ODE needs at one station of one isocurve: how fast the developed
+    point advances (`speed`, length per unit parameter) and how fast its direction turns
+    (`turnRate` = geodesic curvature times speed, radians per unit parameter and therefore a plain
+    number). Both come from a single derivative rectangle. */
+function isocurveDevelopmentSample(surface is map, isUIsocurve is boolean, fixedParameter is number, curveParameter is number) returns map
+{
+    const measured = evaluateIsocurveGeodesicCurvature(surface,
+        isUIsocurve ? curveParameter : fixedParameter,
+        isUIsocurve ? fixedParameter : curveParameter,
+        isUIsocurve);
+    return { "turnRate" : measured.geodesicCurvature * measured.speed, "speed" : measured.speed };
+}
+
+/** Unit 2D direction at a heading of `angle` radians. Plain radians rather than an angle
+    ValueWithUnits throughout the integrator: the heading is a state variable inside a
+    Runge-Kutta step, added to half-steps of itself dozens of times per station, and carrying
+    units through that buys nothing while making every intermediate expression noisier. */
+function developmentDirection(angle is number) returns Vector
+{
+    return vector(cos(angle * radian), sin(angle * radian));
+}
+
+/**
+ * Integrate the development of one isocurve, recording the developed point and heading at each
+ * requested station.
+ *
+ * The state is (heading, x, y) and the system is
+ *      d(heading)/dt = geodesicCurvature * speed
+ *      d(x, y)/dt    = speed * (cos heading, sin heading)
+ * where t is the isocurve's own surface parameter. Classical fourth-order Runge-Kutta, with the
+ * two half-step stages sharing one geometric evaluation (the right-hand side's dependence on the
+ * state is only through `heading`, and `heading`'s own rate does not depend on the state at all —
+ * so the heading update degenerates to Simpson's rule, which is exactly right for it).
+ *
+ * `targetParameters` must be monotone starting from `startParameter`. DESCENDING is legitimate and
+ * is how the transverse curves below the base station are developed: the step width simply comes
+ * out negative, and the same equations then walk the curve backwards correctly, since `speed` is
+ * unsigned and the heading turns the other way of its own accord.
+ *
+ * @returns {map} : { angles : array of plain-number headings, points : array of 2D length Vectors }
+ */
+function integrateDevelopmentAlongIsocurve(surface is map, isUIsocurve is boolean, fixedParameter is number,
+    startParameter is number, targetParameters is array, startAngle is number, startPoint is Vector,
+    stepsBetweenTargets is number) returns map
+{
+    const targetCount = size(targetParameters);
+    var angles = makeArray(targetCount, 0);
+    var points = makeArray(targetCount, startPoint);
+
+    var intervalStart = startParameter;
+    var currentAngle = startAngle;
+    var currentPoint = startPoint;
+    var currentSample = isocurveDevelopmentSample(surface, isUIsocurve, fixedParameter, intervalStart);
+
+    for (var targetIndex = 0; targetIndex < targetCount; targetIndex += 1)
+    {
+        const targetParameter = targetParameters[targetIndex];
+        if (abs(targetParameter - intervalStart) > KNOT_PARAMETER_TOLERANCE)
+        {
+            const stepSize = (targetParameter - intervalStart) / stepsBetweenTargets;
+            for (var step = 0; step < stepsBetweenTargets; step += 1)
+            {
+                // Both ends addressed from intervalStart rather than accumulated step by step, so a
+                // long run cannot drift off its target, and the last step lands on it exactly.
+                const stepStart = intervalStart + step * stepSize;
+                const stepEnd = step == stepsBetweenTargets - 1 ? targetParameter : intervalStart + (step + 1) * stepSize;
+                const stepWidth = stepEnd - stepStart;
+                const middleSample = isocurveDevelopmentSample(surface, isUIsocurve, fixedParameter, 0.5 * (stepStart + stepEnd));
+                const endSample = isocurveDevelopmentSample(surface, isUIsocurve, fixedParameter, stepEnd);
+
+                const firstAngleStep = stepWidth * currentSample.turnRate;
+                const middleAngleStep = stepWidth * middleSample.turnRate;
+                const lastAngleStep = stepWidth * endSample.turnRate;
+
+                const firstPointStep = (stepWidth * currentSample.speed) * developmentDirection(currentAngle);
+                const secondPointStep = (stepWidth * middleSample.speed) * developmentDirection(currentAngle + 0.5 * firstAngleStep);
+                const thirdPointStep = (stepWidth * middleSample.speed) * developmentDirection(currentAngle + 0.5 * middleAngleStep);
+                const fourthPointStep = (stepWidth * endSample.speed) * developmentDirection(currentAngle + middleAngleStep);
+
+                currentAngle = currentAngle + (firstAngleStep + 4 * middleAngleStep + lastAngleStep) / 6;
+                currentPoint = currentPoint +
+                    (firstPointStep + 2 * secondPointStep + 2 * thirdPointStep + fourthPointStep) / 6;
+                currentSample = endSample; // this step's end is the next step's start
+            }
+            intervalStart = targetParameter;
+        }
+        angles[targetIndex] = currentAngle;
+        points[targetIndex] = currentPoint;
+    }
+    return { "angles" : angles, "points" : points };
+}
+
+/** Reject a station list that is not strictly increasing — the development walks it in order and a
+    repeat or a reversal would silently produce a folded grid rather than an error. */
+function verifyStationParameters(stationParameters is array, directionName is string)
+{
+    if (size(stationParameters) < 2)
+    {
+        throw "splineRefinementUtils: developSurfaceIsocurveGrid needs at least two " ~ directionName ~
+            " stations; got " ~ size(stationParameters) ~ ".";
+    }
+    for (var index = 1; index < size(stationParameters); index += 1)
+    {
+        if (stationParameters[index] - stationParameters[index - 1] <= KNOT_PARAMETER_TOLERANCE)
+        {
+            throw "splineRefinementUtils: developSurfaceIsocurveGrid's " ~ directionName ~ " stations must strictly " ~
+                "increase; entries " ~ (index - 1) ~ " and " ~ index ~ " are " ~ stationParameters[index - 1] ~
+                " and " ~ stationParameters[index] ~ ".";
+        }
+    }
+}
+
+/**
+ * Develop a surface into the plane at a rectangular grid of parameter stations — the module's
+ * flattening primitive. See the section header for the construction and for what it does and does
+ * not promise on a surface that is not developable.
+ *
+ * The base U isocurve at `baseVParameter` is developed first, starting at the plane origin heading
+ * along +X; that placement is arbitrary and callers are expected to place the result rigidly
+ * afterwards. Every V isocurve is then developed from its station on that base curve, outward in
+ * both directions, starting at the metric angle between the two isoparametric directions.
+ *
+ * `mirrored` reflects the finished layout across the X axis. That is exactly — not approximately —
+ * the development that would result from taking the opposite surface normal: negating the normal
+ * negates every geodesic curvature and every isoparametric angle, which reflects the base curve
+ * about its own initial tangent and reflects each transverse curve with it. Doing it as one
+ * reflection at the end rather than as sign flips threaded through the integrator is the same map
+ * with far less to get wrong. Callers need it because a definition's normal (Su x Sv) has no
+ * obligation to agree with the orientation of the face the definition came from, and two adjacent
+ * faces that disagree would otherwise develop as mirror images and refuse to register.
+ *
+ * @param uStationParameters {array} : strictly increasing, in the U knot domain
+ * @param vStationParameters {array} : strictly increasing, in the V knot domain
+ * @param baseVParameter {number} : where the base curve sits — parameterAtDirectionArcLengthFraction
+ *      of 0.5 in V is the intended choice
+ * @param stepsBetweenStations {number} : Runge-Kutta steps per inter-station interval, at least 1
+ * @returns {map} : { planarGrid } with planarGrid[uIndex][vIndex] a 2D Vector in the control
+ *      points' own length units
+ */
+export function developSurfaceIsocurveGrid(surface is map, uStationParameters is array, vStationParameters is array,
+    baseVParameter is number, stepsBetweenStations is number, mirrored is boolean) returns map
+{
+    verifyStationParameters(uStationParameters, "U");
+    verifyStationParameters(vStationParameters, "V");
+    if (stepsBetweenStations < 1)
+    {
+        throw "splineRefinementUtils: developSurfaceIsocurveGrid needs at least one integration step between " ~
+            "stations; got " ~ stepsBetweenStations ~ ".";
+    }
+
+    const uCount = size(uStationParameters);
+    const vCount = size(vStationParameters);
+
+    // The V stations split once, for every U station alike: those strictly below the base curve are
+    // walked outward in DESCENDING order, those at or above it in ascending order.
+    var belowCount = 0;
+    while (belowCount < vCount && vStationParameters[belowCount] < baseVParameter - KNOT_PARAMETER_TOLERANCE)
+    {
+        belowCount += 1;
+    }
+    var descendingTargets = makeArray(belowCount, 0);
+    for (var index = 0; index < belowCount; index += 1)
+    {
+        descendingTargets[index] = vStationParameters[belowCount - 1 - index];
+    }
+    var ascendingTargets = makeArray(vCount - belowCount, 0);
+    for (var index = belowCount; index < vCount; index += 1)
+    {
+        ascendingTargets[index - belowCount] = vStationParameters[index];
+    }
+
+    const baseTrack = integrateDevelopmentAlongIsocurve(surface, true, baseVParameter, uStationParameters[0],
+        uStationParameters, 0, vector(0, 0) * meter, stepsBetweenStations);
+
+    var planarGrid = makeArray(uCount, 0);
+    for (var uIndex = 0; uIndex < uCount; uIndex += 1)
+    {
+        const uParameter = uStationParameters[uIndex];
+        const forms = evaluateBSplineSurfaceFundamentalForms(surface, uParameter, baseVParameter);
+        const startAngle = baseTrack.angles[uIndex] + isoparametricAngle(forms) / radian;
+        const startPoint = baseTrack.points[uIndex];
+
+        var row = makeArray(vCount, startPoint);
+        const descendingTrack = integrateDevelopmentAlongIsocurve(surface, false, uParameter, baseVParameter,
+            descendingTargets, startAngle, startPoint, stepsBetweenStations);
+        for (var index = 0; index < belowCount; index += 1)
+        {
+            row[belowCount - 1 - index] = descendingTrack.points[index];
+        }
+        const ascendingTrack = integrateDevelopmentAlongIsocurve(surface, false, uParameter, baseVParameter,
+            ascendingTargets, startAngle, startPoint, stepsBetweenStations);
+        for (var index = belowCount; index < vCount; index += 1)
+        {
+            row[index] = ascendingTrack.points[index - belowCount];
+        }
+
+        if (mirrored)
+        {
+            for (var index = 0; index < vCount; index += 1)
+            {
+                row[index] = vector(row[index][0], -row[index][1]);
+            }
+        }
+        planarGrid[uIndex] = row;
+    }
+    return { "planarGrid" : planarGrid };
+}
+
+/**
+ * How far from an isometry the map taking `sourceSurface` to `targetSurface` is at one shared
+ * parameter — the certification a flattening owes its caller.
+ *
+ * Both surfaces are read AT THE SAME (u, v), so this only means anything when the two share a
+ * parameterization; that is precisely the situation the flattening pipeline arranges by fitting the
+ * flat surface over the source's own knot vectors, and it is why the comparison can be this cheap
+ * and this direct. Nothing is projected, searched for, or matched up.
+ *
+ * The stretch ratios are the square roots of the eigenvalues of the 2x2 pencil solving
+ * det(M_target - lambda * M_source) = 0, where M is the first fundamental form. They are the
+ * largest and smallest factors by which a direction through this point changes length, over every
+ * direction — so `maximumStretchRatio` of 1.004 is "no direction stretches by more than 0.4%",
+ * which is the number a manufacturing caller actually needs. A true isometry gives exactly 1 and 1.
+ *
+ * Both determinants are taken as |Su x Sv|^2 rather than as EG - F^2 for the reason given on
+ * isoparametricAngle: they are equal, and the cross product does not cancel.
+ *
+ * @returns {map} : {
+ *      maximumStretchRatio, minimumStretchRatio : plain numbers, 1 meaning length-preserving;
+ *      areaRatio : plain number, target area element over source area element;
+ *      isoparametricAngleChange : ValueWithUnits angle, target minus source — the shear the map
+ *          applies to the two parameter directions, signed }
+ */
+export function metricDistortionBetweenSurfaces(sourceSurface is map, targetSurface is map,
+    uParameter is number, vParameter is number) returns map
+{
+    const sourceForms = evaluateBSplineSurfaceFundamentalForms(sourceSurface, uParameter, vParameter);
+    const targetForms = evaluateBSplineSurfaceFundamentalForms(targetSurface, uParameter, vParameter);
+    const sourceFrame = tangentFrameFactor(sourceForms);
+    const targetFrame = tangentFrameFactor(targetForms);
+
+    // The 2x2 map carrying a tangent vector's coordinates in the source's orthonormal tangent frame
+    // to its coordinates in the target's, for the same parameter direction: targetFactor times the
+    // INVERSE of sourceFactor. Both factors are upper triangular, so the product is written out
+    // directly instead of inverting anything, and the lower-left entry stays exactly zero.
+    const diagonalU = targetFrame.uLength / sourceFrame.uLength;
+    const diagonalV = targetFrame.perpendicularLength / sourceFrame.perpendicularLength;
+    const offDiagonal = (targetFrame.projection - diagonalU * sourceFrame.projection) / sourceFrame.perpendicularLength;
+
+    // The stable closed form for a 2x2 matrix's singular values: the sum and the difference of the
+    // two are each a HYPOTENUSE — a square root of a sum of squares, with nothing to cancel.
+    //
+    // This replaces the eigenvalues of the pencil det(M_target - lambda M_source) = 0, which is the
+    // same mathematics and is unusable in floating point precisely where it matters most. That route
+    // takes sqrt(trace^2 - 4 det), a radicand that VANISHES exactly when the two stretch ratios are
+    // equal — which is what "this map is an isometry" and "this map is a uniform scale" both mean.
+    // trace and det reach it from different computations (dot products against a cross product), so
+    // they disagree in the last bits, and a residue of 1e-16 under that square root emerges as 1e-8.
+    // A perfect isometry then reports eight-digit distortion, which is not a tolerance to loosen: it
+    // is the answer being destroyed in the one case the caller most needs it right.
+    //
+    // Here an identity map gives diagonals of exactly 1 and an off-diagonal of exactly 0, so the two
+    // hypotenuses are exactly 1 and 0 and both ratios come out exactly 1. Cancellation survives only
+    // in the difference of the hypotenuses, which is small only when the map is genuinely collapsing
+    // a direction to nothing — where an ill-conditioned answer is the honest one.
+    const meanDiagonal = 0.5 * (diagonalU + diagonalV);
+    const halfDiagonalDifference = 0.5 * (diagonalU - diagonalV);
+    const halfOffDiagonal = 0.5 * offDiagonal;
+    const sumRadius = sqrt(meanDiagonal * meanDiagonal + halfOffDiagonal * halfOffDiagonal);
+    const differenceRadius = sqrt(halfDiagonalDifference * halfDiagonalDifference + halfOffDiagonal * halfOffDiagonal);
+
+    return {
+            "maximumStretchRatio" : sumRadius + differenceRadius,
+            "minimumStretchRatio" : abs(sumRadius - differenceRadius),
+            "areaRatio" : diagonalU * diagonalV,
+            "isoparametricAngleChange" : isoparametricAngle(targetForms) - isoparametricAngle(sourceForms)
+        };
+}
+
+/**
+ * The upper-triangular factor expressing the two isoparametric tangents in an orthonormal frame of
+ * their own tangent plane: the first basis vector along Su, the second perpendicular to it.
+ *
+ * Returns { uLength, projection, perpendicularLength }, which are the entries of
+ *      [ uLength  projection            ]
+ *      [ 0        perpendicularLength   ]
+ * the matrix carrying parameter coordinates (du, dv) to that frame. This is the Cholesky factor of
+ * the first fundamental form, arrived at geometrically — which matters, because it means every entry
+ * is a LENGTH computed directly rather than a square root of a difference of squared lengths.
+ *
+ * `perpendicularLength` comes from |Su x Sv| / |Su| rather than from sqrt(G - projection^2). The two
+ * are equal; the second subtracts nearly equal numbers whenever the parameterization is skewed,
+ * which is exactly where the perpendicular component is small and its accuracy is most needed.
+ */
+function tangentFrameFactor(forms is map) returns map
+{
+    const uLength = norm(forms.uTangent);
+    return {
+            "uLength" : uLength,
+            "projection" : dot(forms.vTangent, forms.uTangent) / uLength,
+            "perpendicularLength" : norm(forms.crossProduct) / uLength
+        };
+}
+
+// ============================================================================================
+// Layer 3 — POINT INVERSION. Given a point in space, which parameter of this surface is it?
+//
+// The module header's derivative section names this as the reason the (2, 2) rectangle exists, and
+// it has been the one missing half of that promise. The flattening feature needs it to make two
+// faces AGREE ALONG A SHARED EDGE: the edge is sampled in space, and each sample must be located in
+// each face's own parameterization before it can be pushed through that face's flat map.
+//
+// WHY NOT evDistance, which does closest-point projection in the kernel and would need no code at
+// all. Its returned face parameter is normalized to the face's parameter-space bounding box, not
+// expressed in knot values — a different parameterization from the one the surface definition, the
+// trim loops, and the fitted flat surface all live in. Mixing the two is a silent error, and it is
+// silent in the worst possible way: on a face whose knot domain happens to be [0, 1] the two agree
+// exactly, so the bug hides on the simplest test case and appears on real geometry. The kernel
+// evaluator is still the right tool for a kernel question (which side of a face a normal points),
+// and the feature uses it for exactly that and nothing else.
+// ============================================================================================
+
+/** Bring a parameter back into a direction's domain: wrapped if the direction is periodic, clamped
+    if it is not. The distinction matters to Newton, whose step near a seam legitimately overshoots
+    past the domain end on a closed direction and must not be pinned there. */
+function clampOrWrapParameter(parameter is number, domain is map, isPeriodic is boolean) returns number
+{
+    if (isPeriodic)
+    {
+        const period = domain.end - domain.start;
+        return parameter - period * floor((parameter - domain.start) / period);
+    }
+    return min(domain.end, max(domain.start, parameter));
+}
+
+/**
+ * The parameter whose surface point is closest to `point`, by Newton iteration from a seed — The
+ * NURBS Book section 6.1.
+ *
+ * The function being zeroed is the pair of derivatives of the SQUARED DISTANCE, not the distance
+ * itself: with r = S(u, v) - P, closest means r is perpendicular to both isoparametric tangents, so
+ *      f = r . Su = 0   and   g = r . Sv = 0.
+ * The Jacobian of that pair is symmetric — its off-diagonal entries are both Su . Sv + r . Suv —
+ * which is why a 2x2 solve by hand is all this needs and no matrix machinery is imported.
+ *
+ * Two convergence tests, both from the book, and BOTH are needed. Point coincidence alone declares
+ * victory too early when the surface passes near the target without the foot of the perpendicular
+ * being anywhere nearby; the zero-cosine test alone never terminates for a point that lies exactly
+ * on the surface, where r vanishes and the cosine is 0/0. A step that stops moving is the third
+ * exit, and it is the one that fires when the true closest point is on the domain boundary and the
+ * clamp keeps pushing the iterate back to the same place.
+ *
+ * @param seedUParameter {number} : a starting guess in the U knot domain — use
+ *      invertBSplineSurfacePointWithGridSeed when there is no good one
+ * @returns {map} : {
+ *      uParameter, vParameter : the located parameter, always inside the domain;
+ *      distance : ValueWithUnits, how far the surface point there is from `point`;
+ *      iterations : number of Newton steps actually taken;
+ *      converged : boolean — false means the iteration cap was hit, and the returned parameter is
+ *          the best reached rather than a certified answer }
+ */
+export function invertBSplineSurfacePoint(surface is map, point is Vector, seedUParameter is number,
+    seedVParameter is number) returns map
+{
+    const uDomain = knotDomain(surface.uKnots, surface.uDegree);
+    const vDomain = knotDomain(surface.vKnots, surface.vDegree);
+    const isUPeriodic = surface.isUPeriodic == true;
+    const isVPeriodic = surface.isVPeriodic == true;
+
+    // Scale-free tolerances. The distance test is relative to the patch's own size, taken from the
+    // control net's diagonal, so a millimetre part and a metre part converge to the same number of
+    // significant figures rather than to the same absolute number.
+    //
+    // 1e-10 of the patch rather than something nearer machine epsilon: that is picometres on a
+    // hand-sized part, far below any tolerance a caller could act on, and asking for more would spend
+    // the iteration budget chasing digits nothing reads — reporting `converged : false` for a
+    // parameter that was already exact, and sending a caller that retries on it back through a grid
+    // scan for nothing.
+    const lastRowIndex = size(surface.controlPoints) - 1;
+    const lastColumnIndex = size(surface.controlPoints[0]) - 1;
+    const netDiagonal = norm(surface.controlPoints[lastRowIndex][lastColumnIndex] - surface.controlPoints[0][0]);
+    const distanceTolerance = 1e-10 * (netDiagonal > 0 * meter ? netDiagonal : 1 * meter);
+    const cosineTolerance = 1e-10;
+
+    var uParameter = clampOrWrapParameter(seedUParameter, uDomain, isUPeriodic);
+    var vParameter = clampOrWrapParameter(seedVParameter, vDomain, isVPeriodic);
+    var converged = false;
+    var iterations = 0;
+
+    for (var iteration = 0; iteration < POINT_INVERSION_MAXIMUM_ITERATIONS; iteration += 1)
+    {
+        iterations = iteration + 1;
+        const derivatives = evaluateBSplineSurfaceDerivatives(surface, uParameter, vParameter, 2, 2);
+        const offset = derivatives[0][0] - point;
+        const uTangent = derivatives[1][0];
+        const vTangent = derivatives[0][1];
+        const residual = norm(offset);
+
+        const uCosineNumerator = abs(dot(offset, uTangent));
+        const vCosineNumerator = abs(dot(offset, vTangent));
+        const coincides = residual <= distanceTolerance;
+        const perpendicular = uCosineNumerator <= cosineTolerance * norm(uTangent) * residual &&
+            vCosineNumerator <= cosineTolerance * norm(vTangent) * residual;
+        if (coincides || perpendicular)
+        {
+            converged = true;
+            break;
+        }
+
+        const firstEquation = dot(offset, uTangent);
+        const secondEquation = dot(offset, vTangent);
+        const jacobianUU = squaredNorm(uTangent) + dot(offset, derivatives[2][0]);
+        const jacobianMixed = dot(uTangent, vTangent) + dot(offset, derivatives[1][1]);
+        const jacobianVV = squaredNorm(vTangent) + dot(offset, derivatives[0][2]);
+        const determinant = jacobianUU * jacobianVV - jacobianMixed * jacobianMixed;
+
+        // A singular Jacobian is a real geometric situation, not a numerical accident — it is what
+        // an inflection or a degenerate point looks like from here. There is no descent direction to
+        // take, so stop and report the parameter reached rather than divide by (almost) nothing.
+        if (abs(determinant) <= 1e-14 * abs(jacobianUU * jacobianVV))
+        {
+            break;
+        }
+
+        const uStep = (jacobianMixed * secondEquation - jacobianVV * firstEquation) / determinant;
+        const vStep = (jacobianMixed * firstEquation - jacobianUU * secondEquation) / determinant;
+
+        const nextU = clampOrWrapParameter(uParameter + uStep, uDomain, isUPeriodic);
+        const nextV = clampOrWrapParameter(vParameter + vStep, vDomain, isVPeriodic);
+
+        // The book's third test, in its length form: a step that moves the SURFACE POINT by nothing
+        // is finished, whatever it did to the parameters. This is what terminates a search whose
+        // true answer lies on the domain boundary, where the clamp returns the same parameter every
+        // time and a parameter-difference test would spin to the iteration cap.
+        const movement = norm((nextU - uParameter) * uTangent + (nextV - vParameter) * vTangent);
+        uParameter = nextU;
+        vParameter = nextV;
+        if (movement <= distanceTolerance)
+        {
+            converged = true;
+            break;
+        }
+    }
+
+    return {
+            "uParameter" : uParameter,
+            "vParameter" : vParameter,
+            "distance" : norm(evaluateBSplineSurfacePoint(surface, uParameter, vParameter) - point),
+            "iterations" : iterations,
+            "converged" : converged
+        };
+}
+
+/**
+ * Point inversion with no seed required: scan a coarse grid for the nearest sample, then run Newton
+ * from it.
+ *
+ * The scan is PER SPAN rather than uniform across the domain, for the same reason the arc-length
+ * profile is: a span occupying one percent of the parameter range gets the same number of samples
+ * as a wide one, so a surface with strongly varying knot density is seeded as well in its dense
+ * region as in its sparse one. Uniform sampling is exactly the strategy that misses a narrow span
+ * entirely and seeds Newton into the wrong basin.
+ *
+ * @param seedsPerSpan {number} : samples per span per direction; 3 or 4 is plenty for the smooth
+ *      surfaces this is used on, since Newton only needs the right basin, not a good answer
+ */
+export function invertBSplineSurfacePointWithGridSeed(surface is map, point is Vector, seedsPerSpan is number) returns map
+{
+    const uSeeds = directionSeedParameters(surface.uKnots, surface.uDegree, seedsPerSpan);
+    const vSeeds = directionSeedParameters(surface.vKnots, surface.vDegree, seedsPerSpan);
+
+    var bestU = uSeeds[0];
+    var bestV = vSeeds[0];
+    var bestDistance = undefined;
+    for (var uSeed in uSeeds)
+    {
+        for (var vSeed in vSeeds)
+        {
+            const distance = norm(evaluateBSplineSurfacePoint(surface, uSeed, vSeed) - point);
+            if (bestDistance == undefined || distance < bestDistance)
+            {
+                bestDistance = distance;
+                bestU = uSeed;
+                bestV = vSeed;
+            }
+        }
+    }
+    return invertBSplineSurfacePoint(surface, point, bestU, bestV);
+}
+
+/**
+ * Seed parameters for one direction: `seedsPerSpan` inside every span, plus the domain end —
+ * BUT NEVER MORE THAN `POINT_INVERSION_MAXIMUM_SEEDS_PER_DIRECTION` of them.
+ *
+ * The cap is what makes seeding affordable on a REFINED surface, and it is a correction to a real
+ * blow-up rather than a precaution. Seeds per span is the right density for the handful of spans a
+ * kernel-read surface arrives with; run the identical rule over a surface refined to four hundred
+ * control points and the same call asks for eight hundred seeds per direction, i.e. six hundred and
+ * forty thousand point evaluations, to place ONE Newton start. Quadratic in a number the caller was
+ * encouraged to raise.
+ *
+ * Capping costs nothing that matters, because a seed is not an answer. Newton needs the right basin,
+ * not a good guess, and a refined surface is precisely the case where the seeds are all close
+ * together anyway. The distribution stays span-aware under the cap — seeds are spread through the
+ * SPAN LIST rather than uniformly over the parameter domain, so a narrow span is still visited in
+ * proportion to its share of the spans, which is the property the uncapped rule existed for.
+ *
+ * Below the cap this returns exactly what the per-span rule always returned, half-open midpoints and
+ * all; the generalization is only in how it thins out above it.
+ */
+function directionSeedParameters(knots is array, degree is number, seedsPerSpan is number) returns array
+{
+    if (seedsPerSpan < 1)
+    {
+        throw "splineRefinementUtils: point inversion needs at least one seed per span; got " ~ seedsPerSpan ~ ".";
+    }
+    const breaks = directionBreakValues(knots, degree);
+    const spanCount = size(breaks) - 1;
+    const seedCount = min(spanCount * seedsPerSpan, POINT_INVERSION_MAXIMUM_SEEDS_PER_DIRECTION);
+
+    var seeds = makeArray(seedCount + 1, breaks[0]);
+    for (var seedIndex = 0; seedIndex < seedCount; seedIndex += 1)
+    {
+        // Half-open midpoints walked fractionally along the span list, so no seed lands exactly on a
+        // knot — a knot is where the surface is least smooth and the worst place to take a first
+        // derivative for Newton.
+        const spanPosition = (seedIndex + 0.5) * spanCount / seedCount;
+        const spanIndex = min(spanCount - 1, floor(spanPosition));
+        seeds[seedIndex] = breaks[spanIndex] + (breaks[spanIndex + 1] - breaks[spanIndex]) * (spanPosition - spanIndex);
+    }
+    seeds[seedCount] = breaks[spanCount];
+    return seeds;
+}
+
+// ============================================================================================
+// Layer 3 — 2D RIGID REGISTRATION. Fitting one planar point set onto another.
+//
+// The multi-face half of flattening needs this and nothing more general. Two adjacent faces are
+// developed independently, each landing wherever its own base curve put it; the shared edge is then
+// sampled, carried into both layouts, and one layout is moved onto the other so the two agree along
+// it. That move must be RIGID — a development is an isometry, so anything that scaled or sheared
+// here would be undoing the very property the flattening exists to preserve, and the residual it
+// left behind would be hidden rather than reported.
+//
+// Reflection is deliberately NOT part of the fit. Allowing it would let a face whose development
+// came out mirror-imaged register perfectly and flatten backwards, which is a part that gets
+// manufactured wrong rather than a part that gets rejected. Handedness is settled before this point
+// is reached, against the kernel's own face normal, and `reflectedFitResidual` is returned only so
+// that a caller can SEE when the reflected fit would have been better — which is the signature of
+// exactly that upstream mistake.
+// ============================================================================================
+
+/** Rotate a 2D vector by the cosine/sine pair of a registration. */
+function rotatePlanarVector(cosine is number, sine is number, planarVector is Vector) returns Vector
+{
+    return vector(cosine * planarVector[0] - sine * planarVector[1],
+        sine * planarVector[0] + cosine * planarVector[1]);
+}
+
+/** Apply a registration returned by rigidRegistration2d to a 2D point. */
+export function applyRigidRegistration2d(registration is map, planarPoint is Vector) returns Vector
+{
+    return rotatePlanarVector(registration.cosine, registration.sine, planarPoint) + registration.translation;
+}
+
+/**
+ * The rotation and translation carrying `fromPoints` onto `toPoints` with the least sum of squared
+ * residuals — the 2D case of Kabsch's problem, which in two dimensions has a closed form and needs
+ * no decomposition at all.
+ *
+ * Centre both sets, then the optimal angle is atan2 of the summed cross products over the summed
+ * dot products. (In three dimensions the same argument leads to an SVD; in two, the rotation has a
+ * single parameter and the stationary condition solves directly.)
+ *
+ * Both sums are divided by a squared reference length before atan2, so they reach it as plain
+ * numbers — atan2's ValueWithUnits overload carries a units-equality precondition that a value
+ * arithmetic has driven to exactly zero can fail on.
+ *
+ * @param fromPoints {array} : at least two 2D length Vectors, not all coincident
+ * @param toPoints {array} : the same number of 2D length Vectors, corresponding by index
+ * @returns {map} : {
+ *      cosine, sine : the rotation, as its cosine and sine;
+ *      translation : 2D length Vector, applied AFTER the rotation;
+ *      angle : ValueWithUnits, the same rotation as an angle, for reporting;
+ *      rootMeanSquareResidual, maximumResidual : ValueWithUnits — what the fit could not remove,
+ *          which for a shared edge between two developed faces IS the join mismatch;
+ *      reflectedFitResidual : ValueWithUnits — the root-mean-square the same fit would achieve if
+ *          reflection were allowed. Materially smaller than rootMeanSquareResidual means the two
+ *          layouts disagree in handedness, which is an upstream orientation error, not something to
+ *          fix here }
+ */
+export function rigidRegistration2d(fromPoints is array, toPoints is array) returns map
+{
+    const count = size(fromPoints);
+    if (count < 2 || size(toPoints) != count)
+    {
+        throw "splineRefinementUtils: rigidRegistration2d needs at least two corresponding point pairs; got " ~
+            count ~ " and " ~ size(toPoints) ~ ". One pair fixes a translation but leaves the rotation free.";
+    }
+
+    var fromCentroid = 0 * fromPoints[0];
+    var toCentroid = 0 * toPoints[0];
+    for (var index = 0; index < count; index += 1)
+    {
+        fromCentroid = fromCentroid + fromPoints[index] / count;
+        toCentroid = toCentroid + toPoints[index] / count;
+    }
+
+    var crossSum = 0 * fromPoints[0][0] * toPoints[0][0];
+    var dotSum = crossSum;
+    var largestRadius = 0 * fromPoints[0][0];
+    for (var index = 0; index < count; index += 1)
+    {
+        const fromOffset = fromPoints[index] - fromCentroid;
+        const toOffset = toPoints[index] - toCentroid;
+        crossSum += fromOffset[0] * toOffset[1] - fromOffset[1] * toOffset[0];
+        dotSum += fromOffset[0] * toOffset[0] + fromOffset[1] * toOffset[1];
+        largestRadius = max(largestRadius, norm(fromOffset));
+    }
+    if (largestRadius <= 0 * largestRadius)
+    {
+        throw "splineRefinementUtils: rigidRegistration2d was given " ~ count ~ " coincident source points, which " ~
+            "determine no rotation at all.";
+    }
+
+    const squaredScale = largestRadius * largestRadius;
+    const angle = atan2(crossSum / squaredScale, dotSum / squaredScale);
+    const cosine = cos(angle);
+    const sine = sin(angle);
+    const translation = toCentroid - rotatePlanarVector(cosine, sine, fromCentroid);
+
+    var squaredResidualSum = 0 * squaredScale;
+    var maximumResidual = 0 * largestRadius;
+    const reflected = reflectedRegistrationResiduals(fromPoints, toPoints, fromCentroid, toCentroid);
+    for (var index = 0; index < count; index += 1)
+    {
+        const residual = norm(rotatePlanarVector(cosine, sine, fromPoints[index]) + translation - toPoints[index]);
+        squaredResidualSum += residual * residual;
+        maximumResidual = max(maximumResidual, residual);
+    }
+
+    return {
+            "cosine" : cosine,
+            "sine" : sine,
+            "angle" : angle,
+            "translation" : translation,
+            "rootMeanSquareResidual" : sqrt(squaredResidualSum / count),
+            "maximumResidual" : maximumResidual,
+            "reflectedFitResidual" : reflected
+        };
+}
+
+/** The root-mean-square residual the best REFLECTED rigid fit would leave — the same closed form
+    run against the source set mirrored in its own Y. Diagnostic only; see the section header. */
+function reflectedRegistrationResiduals(fromPoints is array, toPoints is array, fromCentroid is Vector,
+    toCentroid is Vector) returns ValueWithUnits
+{
+    const count = size(fromPoints);
+    var mirroredPoints = makeArray(count, fromPoints[0]);
+    for (var index = 0; index < count; index += 1)
+    {
+        mirroredPoints[index] = vector(fromPoints[index][0], -fromPoints[index][1]);
+    }
+    const mirroredCentroid = vector(fromCentroid[0], -fromCentroid[1]);
+
+    var crossSum = 0 * fromPoints[0][0] * toPoints[0][0];
+    var dotSum = crossSum;
+    var largestRadius = 0 * fromPoints[0][0];
+    for (var index = 0; index < count; index += 1)
+    {
+        const fromOffset = mirroredPoints[index] - mirroredCentroid;
+        const toOffset = toPoints[index] - toCentroid;
+        crossSum += fromOffset[0] * toOffset[1] - fromOffset[1] * toOffset[0];
+        dotSum += fromOffset[0] * toOffset[0] + fromOffset[1] * toOffset[1];
+        largestRadius = max(largestRadius, norm(fromOffset));
+    }
+    const squaredScale = largestRadius * largestRadius;
+    const angle = atan2(crossSum / squaredScale, dotSum / squaredScale);
+    const cosine = cos(angle);
+    const sine = sin(angle);
+    const translation = toCentroid - rotatePlanarVector(cosine, sine, mirroredCentroid);
+
+    var squaredResidualSum = 0 * squaredScale;
+    for (var index = 0; index < count; index += 1)
+    {
+        const residual = norm(rotatePlanarVector(cosine, sine, mirroredPoints[index]) + translation - toPoints[index]);
+        squaredResidualSum += residual * residual;
+    }
+    return sqrt(squaredResidualSum / count);
 }
