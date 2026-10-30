@@ -1,8 +1,9 @@
 // std-sync/sync.mjs — update THIS custom repo's Standard Library reference files from the
 // public upstream mirror. Pure git: no Onshape login, no API, no credentials.
 //
-// It overwrites the root-level std *.fs with the upstream mirror's, and removes any module
-// upstream dropped. It NEVER touches custom-features/ or anything else in this repo.
+// It overwrites the root-level std *.fs with the upstream mirror's, removes any module upstream
+// dropped, and sets the authoring version AGENTS.md hands out for new custom features to the
+// synced version. It NEVER touches custom-features/ or anything else in this repo.
 //
 // This is deliberately NOT the Onshape fetcher — that lives in the public mirror repo and
 // maintains the mirror. This tool only consumes what the mirror already published.
@@ -12,7 +13,7 @@
 //   node std-sync/sync.mjs --commit   # ...and commit automatically
 //   node std-sync/sync.mjs <ref>      # sync to a specific upstream ref/commit instead of latest
 import { execSync } from 'node:child_process';
-import { writeFileSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 
@@ -57,13 +58,43 @@ const upstreamSet = new Set(upstreamFs);
 const removed = currentFs.filter((f) => !upstreamSet.has(f));
 for (const f of removed) { const p = join(REPO, f); if (existsSync(p)) rmSync(p); }
 
-// 7. stage only the std files we touched (never custom-features/)
+// 7. set the authoring version in AGENTS.md: the "current version number" line and the example
+//    header under it. Staged with the sync only when AGENTS.md had no other uncommitted edits,
+//    so a sync commit never sweeps unrelated work in with it.
+const AGENTS = join(REPO, 'AGENTS.md');
+let agentsNotice = '';
+let stageAgents = false;
+if (/^\d+$/.test(label) && existsSync(AGENTS)) {
+  const agentsWasClean = git('status --porcelain -- AGENTS.md').trim() === '';
+  const lines = readFileSync(AGENTS, 'utf8').split('\n');
+  const versionLine = lines.findIndex((l) => /current version number of the Onshape standard library is \d+/.test(l));
+  const exampleLine = lines.findIndex((l) => /"FeatureScript ✨;" should become "FeatureScript \d+;"/.test(l));
+  if (versionLine < 0 || exampleLine < 0) {
+    agentsNotice = '! AGENTS.md: authoring-version lines not found; set the version there by hand.';
+  } else {
+    const previous = lines[versionLine].match(/standard library is (\d+)/)[1];
+    if (previous !== label) {
+      lines[versionLine] = lines[versionLine].replace(/(standard library is )\d+/, `$1${label}`);
+      lines[exampleLine] = lines[exampleLine]
+        .replace(/FeatureScript \d+;/g, `FeatureScript ${label};`)
+        .replace(/version : "\d+\.0"/g, `version : "${label}.0"`);
+      writeFileSync(AGENTS, lines.join('\n'));
+      stageAgents = agentsWasClean;
+      agentsNotice = `AGENTS.md: authoring version ${previous} -> ${label}`
+        + (agentsWasClean ? '' : ' (NOT staged: AGENTS.md has other uncommitted edits; stage it yourself)');
+    }
+  }
+}
+
+// 8. stage only the std files we touched, plus AGENTS.md when step 7 cleared it (never custom-features/)
 const touched = [...new Set([...upstreamFs, ...removed])];
 for (let i = 0; i < touched.length; i += 100) git(`add -A -- ${touched.slice(i, i + 100).map((f) => `"${f}"`).join(' ')}`);
+if (stageAgents) git('add -- AGENTS.md');
 
 const stat = git('diff --cached --shortstat').trim();
 console.log(`\nSynced ${upstreamFs.length} std modules from ${REF} (version ${label}).`);
 if (removed.length) console.log(`Removed ${removed.length} module(s) no longer upstream: ${removed.join(', ')}`);
+if (agentsNotice) console.log(agentsNotice);
 if (!stat) { console.log('Already up to date — no changes.'); process.exit(0); }
 console.log(stat);
 
