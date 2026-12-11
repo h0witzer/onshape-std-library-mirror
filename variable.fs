@@ -12,6 +12,7 @@ import(path : "onshape/std/containers.fs", version : "✨");
 import(path : "onshape/std/debug.fs", version : "✨");
 import(path : "onshape/std/evaluate.fs", version : "✨");
 import(path : "onshape/std/feature.fs", version : "✨");
+import(path : "onshape/std/properties.fs", version : "✨");
 import(path : "onshape/std/string.fs", version : "✨");
 import(path : "onshape/std/valueBounds.fs", version : "✨");
 import(path : "onshape/std/manipulator.fs", version : "✨");
@@ -113,6 +114,17 @@ export enum ResultType
 }
 
 /**
+ * What type of variable it is, when it is other than Length/Angle/Number
+ */
+export enum OtherVariableType
+{
+    annotation { "Name" : "Any" }
+    ANY,
+    annotation { "Name" : "Material" }
+    MATERIAL
+}
+
+/**
  * table index bounds
  */
 export const TABLE_INDEX_BOUNDS =
@@ -196,8 +208,18 @@ export const assignVariable = defineFeature(function(context is Context, id is I
             }
             else if (definition.variableType == VariableType.ANY)
             {
-                annotation { "Name" : "Value", "UIHint" : UIHint.INITIAL_FOCUS_ON_EDIT }
-                isAnything(definition.anyValue);
+                annotation { "Name" : "Other"}
+                definition.otherAssigned is OtherVariableType;
+                if (definition.otherAssigned == OtherVariableType.ANY)
+                {
+                    annotation { "Name" : "Value", "UIHint" : UIHint.INITIAL_FOCUS_ON_EDIT }
+                    isAnything(definition.anyValue);
+                }
+                else if (definition.otherAssigned == OtherVariableType.MATERIAL)
+                {
+                    annotation { "Name" : "Material", "UIHint" : UIHint.INITIAL_FOCUS_ON_EDIT }
+                    definition.material is MaterialParameter;
+                }
             }
 
             annotation { "UIHint" : UIHint.ALWAYS_HIDDEN }
@@ -387,11 +409,28 @@ export const assignVariable = defineFeature(function(context is Context, id is I
             else if (definition.variableType == VariableType.NUMBER)
                 value = definition.numberValue;
             else if (definition.variableType == VariableType.ANY)
-                value = definition.anyValue;
+            {
+                if (definition.otherAssigned == OtherVariableType.MATERIAL && definition.material != undefined)
+                {
+                    value = definition.material.material;
+                }
+                else
+                {
+                    value = definition.anyValue;
+                }
+                if (value == undefined && definition.otherAssigned == OtherVariableType.MATERIAL)
+                {
+                    // Edits not made through edit logic (e.g. the variable table) leave a stale stored value
+                    setFeatureComputedParameter(context, id, { "name" : "value", "value" : "?" });
+                    throw regenError(ErrorStringEnum.SELECT_MATERIAL_DATA, ["material"]);
+                }
+            }
 
             if (isAtVersionOrLater(context, FeatureScriptVersionNumber.V424_VARIABLE_WARNINGS))
             {
-                if (value == undefined)
+                const isMaterial = definition.variableType == VariableType.ANY
+                        && definition.otherAssigned == OtherVariableType.MATERIAL;
+                if (value == undefined && !isMaterial)
                 {
                     reportFeatureWarning(context, id, ErrorStringEnum.VARIABLE_CANNOT_EVALUATE);
                 }
@@ -636,6 +675,7 @@ export const assignVariable = defineFeature(function(context is Context, id is I
         mode : VariableMode.ASSIGNED,
         description : "",
         variableType : VariableType.ANY,
+        otherAssigned : OtherVariableType.ANY,
 
         // If mode is set to MEASURED, the default measurement mode is DISTANCE.
         measurementMode : VariableMeasurementMode.DISTANCE,
@@ -717,8 +757,21 @@ precondition
     }
     else if (definition.variableType == VariableType.ANY)
     {
-        annotation { "Name" : "Value", "UIHint" : UIHint.INITIAL_FOCUS_ON_EDIT }
-        isAnything(definition.anyValue);
+        if (definition.otherAssigned != undefined)
+        {
+            annotation { "Name" : "Other"}
+            definition.otherAssigned is OtherVariableType;
+        }
+        if (definition.otherAssigned == OtherVariableType.MATERIAL)
+        {
+            annotation { "Name" : "Value", "UIHint" : UIHint.INITIAL_FOCUS_ON_EDIT }
+            definition.material is MaterialParameter;
+        }
+        else
+        {
+            annotation { "Name" : "Value", "UIHint" : UIHint.INITIAL_FOCUS_ON_EDIT }
+            isAnything(definition.anyValue);
+        }
     }
 
     if (definition.description != undefined)
@@ -742,6 +795,10 @@ precondition
         @setFeatureComputedParameter(context, id, { "name" : "variableType", "value" : definition.variableType });
         @setFeatureComputedParameter(context, id, { "name" : "mode", "value" : VariableMode.ASSIGNED });
         @setFeatureComputedParameter(context, id, { "name" : "description", "value" : definition.description });
+        @setFeatureComputedParameter(context, id, {
+            "name" : "otherAssigned",
+            "value" : definition.otherAssigned == undefined ? OtherVariableType.ANY : definition.otherAssigned });
+
 
         // call the very trimmed down version of assignVariable
         variableStudioAssignVariableInternal(context, id, visible);
@@ -780,11 +837,28 @@ function variableStudioAssignVariableInternal(context is Context, id is Id, defi
     else if (definition.variableType == VariableType.NUMBER)
         value = definition.numberValue;
     else if (definition.variableType == VariableType.ANY)
-        value = definition.anyValue;
+    {
+        if (definition.otherAssigned == OtherVariableType.MATERIAL && definition.material != undefined)
+        {
+            value = definition.material.material;
+        }
+        else
+        {
+            value = definition.anyValue;
+        }
+        // needed to make sure unset materials created in variable studios do not show in autocomplete
+        if (value == undefined && definition.otherAssigned == OtherVariableType.MATERIAL)
+        {
+            setFeatureComputedParameter(context, id, { "name" : "value", "value" : "?" });
+            throw regenError(ErrorStringEnum.SELECT_MATERIAL_DATA, ["material"]);
+        }
+    }
 
     if (isAtVersionOrLater(context, FeatureScriptVersionNumber.V424_VARIABLE_WARNINGS))
     {
-        if (value == undefined)
+        const isMaterial = definition.variableType == VariableType.ANY
+                && definition.otherAssigned == OtherVariableType.MATERIAL;
+        if (value == undefined && !isMaterial)
         {
             reportFeatureWarning(context, id, ErrorStringEnum.VARIABLE_CANNOT_EVALUATE);
         }
@@ -830,8 +904,17 @@ export function verifyVariableName(context is Context, name is string, faultyPar
 function publishVariableValue(name is string, context is Context, id is Id, value, description)
 {
     setVariable(context, name, value, (description is string) ? description : "");
-    const quotedValue = (value is string) ? ('"' ~ value ~ '"') : value;
-    setFeatureComputedParameter(context, id, { "name" : "value", "value" : quotedValue });
+    var displayValue = value;
+    if (value is string)
+    {
+        displayValue = '"' ~ value ~ '"';
+    }
+    else if (value is Material)
+    {
+        // The feature name and tooltip display a Material by its name
+        displayValue = value.name;
+    }
+    setFeatureComputedParameter(context, id, { "name" : "value", "value" : displayValue });
 }
 
 /**
@@ -1177,6 +1260,17 @@ function getLineFromSide(context is Context, sideEntity)
     return undefined;
 }
 
+// copyParameter only supports quantity sources, so a Material is displayed by name
+function getAnyVariableDisplayValue(definition is map)
+{
+    if (definition.otherAssigned == OtherVariableType.MATERIAL)
+    {
+        const currentMaterial = definition.material != undefined ? definition.material.material : undefined;
+        return (currentMaterial is map && currentMaterial.name is string) ? currentMaterial.name : "?";
+    }
+    return copyParameter("anyValue");
+}
+
 /**
  * @internal
  * Editing logic function for populating the displayValue parameter
@@ -1189,7 +1283,7 @@ export function variableEditLogic(context is Context, id is Id, oldDefinition is
                     VariableType.LENGTH : copyParameter("lengthValue"),
                     VariableType.ANGLE : copyParameter("angleValue"),
                     VariableType.NUMBER : copyParameter("numberValue"),
-                    VariableType.ANY : copyParameter("anyValue")
+                    VariableType.ANY : getAnyVariableDisplayValue(definition)
                 };
     }
     else

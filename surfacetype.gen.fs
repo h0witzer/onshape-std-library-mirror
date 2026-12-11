@@ -19,7 +19,8 @@ export enum SurfaceType
     REVOLVED,
     EXTRUDED,
     MESH,
-    SPLINE
+    SPLINE,
+    OFFSET
 }
 
 

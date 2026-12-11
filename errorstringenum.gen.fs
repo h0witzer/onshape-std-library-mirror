@@ -2079,7 +2079,7 @@ export enum ErrorStringEnum
     RULED_SURFACE_EDGE_PARALLEL_REFERENCE,
     /* Simulation must contain at least one fixed instance or boundary condition. Alternatively, enable Inertial relief. */
     FIXED_PART_REQUIRED_FOR_SIMULATION,
-    /* All components must be assigned a material. */
+    /* All non-fixed components must be assigned a material. */
     MATERIAL_ASSIGNMENT_REQUIRED_FOR_SIMULATION,
     /* At least one load required. */
     LOAD_REQUIRED_FOR_LINEAR_STATIC_SIMULATION,
@@ -3635,8 +3635,16 @@ export enum ErrorStringEnum
     CUSTOM_STANDARD_CONTENT_TAG_PART_CONSUMED,
     /* Exclude from properties requires the assembly default configuration to reference the default configuration of all top level sub assemblies. Correct the reference in the Configuration panel. */
     ASSEMBLY_COSMETIC_CONFIG_NOT_AT_DEFAULT,
+    /* Material variable must evaluate to a Material. */
+    MATERIAL_VARIABLE_NOT_MATERIAL,
     /* Assembly contains an unsupported open mesh instance. */
-    FGS_SOLID_MESH_WITH_BOUNDARY_EDGES
+    FGS_SOLID_MESH_WITH_BOUNDARY_EDGES,
+    /* Import Studio translation request is unavailable. */
+    IMPORT_STUDIO_TRANSLATION_REQUEST_UNAVAILABLE,
+    /* Import Studio intermediate translation is unavailable. */
+    IMPORT_STUDIO_INTERMEDIATE_UNAVAILABLE,
+    /* Select material. */
+    SELECT_MATERIAL_DATA
 }
 
 

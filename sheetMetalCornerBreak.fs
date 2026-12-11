@@ -30,6 +30,7 @@ export enum EdgeBlendType
     CHAMFER
 }
 
+const FILLET_NON_CIRCULAR_RADIUS = "radius";
 const FILLET_WIDTH = "filletWidth";
 
 /**
@@ -300,7 +301,7 @@ export function smEdgeBlendManipulatorChange(context is Context, definition is m
 {
     const operativeEntity = findManipulationEntity(context, definition);
     if (operativeEntity != undefined)
-        return onFilletControlManipulatorChange(context, definition, newManipulators, operativeEntity, FILLET_WIDTH);
+        return onFilletControlManipulatorChange(context, definition, newManipulators, operativeEntity, FILLET_NON_CIRCULAR_RADIUS, FILLET_WIDTH);
     else
         return definition;
 }

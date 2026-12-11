@@ -274,7 +274,7 @@ export const sweep = defineFeature(function(context is Context, id is Id, defini
  * Editing logic function for sweep feature.
  */
 export function sweepEditLogic(context is Context, id is Id, oldDefinition is map, definition is map,
-    isCreating is boolean, specifiedParameters is map, hiddenBodies is Query) returns map
+    specifiedParameters is map, hiddenBodies is Query) returns map
 {
     if (definition.bodyType == ExtendedToolBodyType.SOLID || definition.bodyType == ExtendedToolBodyType.THIN)
     {

@@ -8,6 +8,7 @@ FeatureScript ✨; /* Automatically generated version */
 /**
  * Defines the type of property that is being applied to a part.
  * @value CUSTOM : Requires a custom property id to specify fully.
+ * @value TESSELLATION_QUALITY : Specified by a [TessellationQuality].
  */
 export enum PropertyType
 {
@@ -25,7 +26,8 @@ export enum PropertyType
     EXCLUDE_FROM_BOM,
     CUSTOM,
     MASS_OVERRIDE,
-    REVISION
+    REVISION,
+    TESSELLATION_QUALITY
 }
 
 

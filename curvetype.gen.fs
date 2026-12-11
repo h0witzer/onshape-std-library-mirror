@@ -14,7 +14,9 @@ export enum CurveType
     LINE,
     OTHER,
     ELLIPSE,
-    SPLINE
+    SPLINE,
+    INTERSECTION,
+    CONIC
 }
 
 

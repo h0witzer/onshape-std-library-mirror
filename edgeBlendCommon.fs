@@ -137,7 +137,7 @@ export function addFilletControlManipulator(context is Context, id is Id, defini
 /**
  *  fillet manipulator change function
  */
-export function onFilletControlManipulatorChange(context is Context, definition is map, newManipulators is map, manipulatorEntity is Query, widthFieldName is string) returns map
+export function onFilletControlManipulatorChange(context is Context, definition is map, newManipulators is map, manipulatorEntity is Query, nonCircularRadiusFieldName is string, widthFieldName is string) returns map
 {
     try
     {
@@ -158,7 +158,7 @@ export function onFilletControlManipulatorChange(context is Context, definition 
                 }
                 else
                 {
-                    definition.nonCircularRadius = radius;
+                    definition[nonCircularRadiusFieldName] = radius;
                 }
             }
             else

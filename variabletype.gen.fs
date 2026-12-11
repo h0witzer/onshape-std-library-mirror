@@ -14,7 +14,7 @@ export enum VariableType
     ANGLE,
     annotation {"Name" : "Number"}
     NUMBER,
-    annotation {"Name" : "Any"}
+    annotation {"Name" : "Other"}
     ANY
 }
 

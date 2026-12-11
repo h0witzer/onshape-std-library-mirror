@@ -115,6 +115,7 @@ const VARIABLE_FILLET_EDGE_MAP = {
         "magnitude" : "pointOnEdgeVariableMagnitude"
     };
 
+const FILLET_NON_CIRCULAR_RADIUS = "nonCircularRadius";
 const FILLET_WIDTH = "width";
 
 /**
@@ -173,7 +174,7 @@ export const fillet = defineFeature(function(context is Context, id is Id, defin
                 else
                 {
                     annotation { "Name" : "Radius", "UIHint" : UIHint.REMEMBER_PREVIOUS_VALUE }
-                    isLength(definition.nonCircularRadius, BLEND_BOUNDS);
+                    isLength(definition[FILLET_NON_CIRCULAR_RADIUS], BLEND_BOUNDS);
                 }
             }
             else
@@ -1117,7 +1118,7 @@ export function filletManipulatorChange(context is Context, definition is map, n
         {
             // convert given offset and edge topology into new radius
             const operativeEntity = findManipulationEntity(context, definition);
-            return onFilletControlManipulatorChange(context, definition, newManipulators, operativeEntity, FILLET_WIDTH);
+            return onFilletControlManipulatorChange(context, definition, newManipulators, operativeEntity, FILLET_NON_CIRCULAR_RADIUS, FILLET_WIDTH);
         }
         else // points on edges manipulators
         {

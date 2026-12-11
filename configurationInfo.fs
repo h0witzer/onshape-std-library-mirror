@@ -7,6 +7,90 @@ import(path : "onshape/std/units.fs", version : "✨");
 
 /**
  * @internal
+ *
+ * Describes the element a parameter library currently selects. The definitions passed to editing logic map the id of
+ * each parameter library parameter to one of these. Editing logic may change `selection.configuration` in the
+ * definition it returns to change the selected configuration. A changed quantity input is written back as
+ * its value in the units of its current value, or else the document's units, replacing its expression.
+ *
+ * - `selection` is the current [ParameterLibrarySelection].
+ * - `selectedConfigurationInfo` describes the element's configuration inputs, including their types.
+ * - `selectedTable`, if the element's variable values were precomputed, has one row per selectable configuration.
+ *   Each row maps the ids of the inputs visible in that configuration to their values in `configuration`, as in
+ *   [ParameterLibrarySelection], and variable names to their values in `values`. Otherwise `selectedTable` is
+ *   undefined.
+ *
+ * For example, for an element with a `size` enum input and a `fine` boolean input that is only visible for size `m6`:
+ * ```
+ * {
+ *     "selection" : { "path" : [...], "configuration" : { "size" : "m6", "fine" : true } } as ParameterLibrarySelection,
+ *     "selectedConfigurationInfo" : ...,
+ *     "selectedTable" : [
+ *         { "configuration" : { "size" : "m5" }, "values" : { "holeDiameter" : 4.2 * millimeter } },
+ *         { "configuration" : { "size" : "m6", "fine" : false }, "values" : { "holeDiameter" : 5 * millimeter } },
+ *         { "configuration" : { "size" : "m6", "fine" : true }, "values" : { "holeDiameter" : 5.2 * millimeter } }
+ *     ]
+ * }
+ * ```
+ * The values of the current selection are those of the row whose `configuration` entries all match
+ * `selection.configuration`.
+ */
+export type ParameterLibraryElementInfo typecheck canBeParameterLibraryElementInfo;
+
+predicate canBeParameterLibraryElementInfo(value)
+{
+    value is map;
+    value.selection is ParameterLibrarySelection;
+    value.selectedConfigurationInfo is ConfigurationInfo;
+    value.selectedTable == undefined || canBeParameterLibraryTable(value.selectedTable);
+}
+
+predicate canBeParameterLibraryTable(value)
+{
+    value is array;
+    for (var row in value)
+    {
+        row is map;
+        isConfigurationValueMap(row.configuration);
+        row.values is map;
+        for (var entry in row.values)
+            entry.key is string;
+    }
+}
+
+/**
+ * @internal
+ *
+ * `path` holds the ids of the library nodes leading to the selected element. `configuration` maps the id of each
+ * configuration input of the element to its selected option id for enum inputs, or otherwise its value as a feature
+ * definition would hold it: a boolean, a string, or the value of a quantity input's expression (`undefined` if the
+ * expression cannot be evaluated).
+ */
+export type ParameterLibrarySelection typecheck canBeParameterLibrarySelection;
+
+predicate canBeParameterLibrarySelection(value)
+{
+    value is map;
+    value.path is array;
+    for (var nodeId in value.path)
+        nodeId is string;
+    value.configuration is map;
+    for (var entry in value.configuration)
+        entry.key is string;
+}
+
+predicate isConfigurationValueMap(value)
+{
+    value is map;
+    for (var entry in value)
+    {
+        entry.key is string;
+        entry.value is string || entry.value is boolean;
+    }
+}
+
+/**
+ * @internal
  */
 export type TabLibraryInfo typecheck canBeTabLibraryInfo;
 

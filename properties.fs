@@ -4,7 +4,8 @@ FeatureScript ✨; /* Automatically generated version */
 // Copyright (c) 2013-Present PTC Inc.
 
 /**
- * Properties include name, appearance, material, and part number (see [PropertyType]).  They can be set in FeatureScript, but not read.
+ * Properties include name, appearance, material, part number, and tessellation quality (see [PropertyType]).
+ * They can be set in FeatureScript, and read in some contexts (see [getProperty]).
  */
 import(path : "onshape/std/containers.fs", version : "✨");
 import(path : "onshape/std/context.fs", version : "✨");
@@ -13,6 +14,7 @@ import(path : "onshape/std/string.fs", version : "✨");
 import(path : "onshape/std/units.fs", version : "✨");
 
 export import(path : "onshape/std/propertytype.gen.fs", version : "✨");
+export import(path : "onshape/std/tessellationquality.gen.fs", version : "✨");
 
 /**
  * Sets a property on a set of bodies and/or faces. The allowed properties are listed in [PropertyType]. Only
@@ -32,11 +34,12 @@ export import(path : "onshape/std/propertytype.gen.fs", version : "✨");
  *          [company's custom properties page](https://cad.onshape.com/help/index.htm#cshid=company_properties).
  *          Note that, apart from the properties whose value is a list of ids described below, this call
  *          performs no checks as to whether the custom property value is valid, so invalid property values
- *          may be recorded.
+ *          may be recorded.  The tessellation quality cannot be set as a `CUSTOM` property; use
+ *          `TESSELLATION_QUALITY` instead.
  *      @field value : A [Color] if the `propertyType` is `APPEARANCE`, a [Material] if it is `MATERIAL`,
  *          a boolean if it is `EXCLUDE_FROM_BOM`, a value with mass units if it is `MASS_OVERRIDE`,
- *          and a string otherwise.  The value should be a string for a `CUSTOM` property even if the property
- *          is of a non-string type.
+ *          a [TessellationQuality] if it is `TESSELLATION_QUALITY`, and a string otherwise.  The value should be
+ *          a string for a `CUSTOM` property even if the property is of a non-string type.
  *          @eg `color(1, 0, 0)` to make the part red.
  *
  *          The value of a `CUSTOM` property whose type is a category or a user, which includes the built-in
@@ -60,6 +63,8 @@ precondition
     else if (definition.propertyType == PropertyType.MASS_OVERRIDE)
         ((definition.value is string) ||
          (definition.value is ValueWithUnits && definition.value.unit == MASS_UNITS));
+    else if (definition.propertyType == PropertyType.TESSELLATION_QUALITY)
+        definition.value is TessellationQuality;
     else
         definition.value is string;
 
@@ -86,7 +91,8 @@ precondition
  * properties listed on PropertyType) or a custom property defined in company settings.
  *
  * The returned value's type will correspond to the property type: A [Color] if the `propertyType`
- * is `APPEARANCE`, a [Material] if it is `MATERIAL`, a boolean if it is `EXCLUDE_FROM_BOM`, and
+ * is `APPEARANCE`, a [Material] if it is `MATERIAL`, a boolean if it is `EXCLUDE_FROM_BOM`, a value with
+ * mass units if it is `MASS_OVERRIDE`, a [TessellationQuality] if it is `TESSELLATION_QUALITY`, and
  * a string otherwise.  `CUSTOM` property's returned value will always be a string, even if the
  * custom property is of a non-string type.
  *
@@ -149,6 +155,10 @@ precondition
         {
             result *= kilogram;
         }
+        else if (definition.propertyType == PropertyType.TESSELLATION_QUALITY)
+        {
+            result = result as TessellationQuality;
+        }
     }
     return result;
 }
@@ -193,7 +203,9 @@ const pressureMaterialProperties = [ "youngsModulus",
     "tensileYieldStrength", "ultimateTensileStrength",
     "compressiveYieldStrength", "ultimateCompressiveStrength"];
 
-const allMaterialProperties = concatenateArrays([ "name", "density", "poissonsRatio" ], pressureMaterialProperties);
+const allMaterialProperties = concatenateArrays(
+    [ "name", "density", "poissonsRatio", "materialId", "libraryName", "libraryReference" ],
+    pressureMaterialProperties);
 
 /** Typecheck for [Material]. Any map that includes a `name` field and a `density` field can be a material. */
 export predicate canBeMaterial(value)
@@ -210,6 +222,10 @@ export predicate canBeMaterial(value)
         if (key == "poissonsRatio")
         {
             value[key] is number;
+        }
+        else if (key == "materialId" || key == "libraryName")
+        {
+            value[key] is string;
         }
         else if (isIn(key, pressureMaterialProperties))
         {
@@ -228,5 +244,20 @@ export function material(name is string, density is ValueWithUnits)
 precondition density.unit == DENSITY_UNITS;
 {
     return { "name" : name, "density" : density } as Material;
+}
+
+/**
+ * The value of a material parameter. `material` is undefined if no material has been selected.
+ * @type {{
+ *      @field material {Material} : @optional The selected material.
+ * }}
+ */
+export type MaterialParameter typecheck canBeMaterialParameter;
+
+/** Typecheck for [MaterialParameter] */
+export predicate canBeMaterialParameter(value)
+{
+    value is map;
+    value.material is Material || value.material is undefined;
 }
 
